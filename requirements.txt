@@ -1,0 +1,14 @@
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+httpx==0.28.1
+pydantic==2.13.5
+pydantic-settings==2.16.3
+python-multipart==0.0.32
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
+pgvector==0.5.1
+numpy==2.5.3
+pypdf==6.17.0
+beautifulsoup4==4.15.0
+FlashRank==0.2.10
+streamlit==1.68.0

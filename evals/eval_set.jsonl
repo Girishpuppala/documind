@@ -1,0 +1,40 @@
+{"id": "q01", "question": "How much does the Team plan cost when billed annually?", "expected_answer": "$29 per user per month.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q02", "question": "How much is the Team plan billed monthly?", "expected_answer": "$35 per user per month.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q03", "question": "What is the minimum number of seats on the Business plan?", "expected_answer": "5 seats.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q04", "question": "How long is the free trial and which plan does it cover?", "expected_answer": "14 days of the Business plan, no credit card required.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q05", "question": "What happens when the free trial ends without choosing a paid plan?", "expected_answer": "The workspace moves to the Starter plan.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q06", "question": "What discount do students get?", "expected_answer": "50% off the Team plan with a school email address.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q07", "question": "How much does extra storage cost?", "expected_answer": "$0.10 per GB per month.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q08", "question": "How much storage does the Starter plan include?", "expected_answer": "2 GB (and one project).", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q09", "question": "Do prices include VAT?", "expected_answer": "No, prices exclude VAT and sales tax, which are added at checkout.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q10", "question": "What discount do non-profit organizations get?", "expected_answer": "30% off any paid plan after verification.", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "q11", "question": "Can I get a refund on an annual plan?", "expected_answer": "Yes, a full refund within 30 days of the first paid charge.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q12", "question": "Are monthly plans refundable?", "expected_answer": "No; you can cancel anytime and it takes effect at the end of the billing cycle.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q13", "question": "What happens to unused money when I downgrade?", "expected_answer": "It is added as account credit applied to future invoices, not refunded as cash.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q14", "question": "How many times is a failed payment retried?", "expected_answer": "3 times over 7 days.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q15", "question": "When does a workspace become read-only after a failed payment?", "expected_answer": "14 days after the first failed payment.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q16", "question": "When is a workspace deleted for non-payment?", "expected_answer": "After 60 days without payment.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q17", "question": "Who can pay by ACH bank transfer?", "expected_answer": "US customers on annual plans of $5,000 or more.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q18", "question": "How long do refunds take to arrive?", "expected_answer": "5 to 10 business days, to the original payment method.", "expected_sources": ["billing-and-refunds.md"], "answerable": true}
+{"id": "q19", "question": "What uptime does the Business plan guarantee?", "expected_answer": "99.9% monthly uptime.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q20", "question": "What uptime SLA does Enterprise have?", "expected_answer": "99.95% monthly uptime.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q21", "question": "What service credit do I get if uptime drops below 99.0%?", "expected_answer": "25% of that month's fee.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q22", "question": "How long do I have to claim service credits?", "expected_answer": "Within 30 days of the end of the affected month, via a support ticket.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q23", "question": "When is scheduled maintenance?", "expected_answer": "Sundays between 02:00 and 04:00 UTC, with at least 72 hours' notice.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q24", "question": "How fast does support respond on the Team plan?", "expected_answer": "First response within 1 business day, by email.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q25", "question": "What support does Enterprise get for Severity 1 incidents?", "expected_answer": "24/7 support with a 1-hour first response and a named technical account manager.", "expected_sources": ["sla-and-support.md"], "answerable": true}
+{"id": "q26", "question": "Which security certifications does Northwind Cloud have?", "expected_answer": "SOC 2 Type II and ISO 27001.", "expected_sources": ["security.md"], "answerable": true}
+{"id": "q27", "question": "How is data encrypted?", "expected_answer": "AES-256 at rest and TLS 1.2 or higher in transit.", "expected_sources": ["security.md"], "answerable": true}
+{"id": "q28", "question": "Which data regions are available?", "expected_answer": "United States (Virginia), European Union (Frankfurt) and Asia-Pacific (Singapore).", "expected_sources": ["security.md"], "answerable": true}
+{"id": "q29", "question": "How often are backups taken and how long are they kept?", "expected_answer": "Every 6 hours, kept for 35 days.", "expected_sources": ["security.md"], "answerable": true}
+{"id": "q30", "question": "Which plan includes SCIM provisioning?", "expected_answer": "Enterprise only.", "expected_sources": ["security.md"], "answerable": true}
+{"id": "q31", "question": "What is the minimum password length?", "expected_answer": "12 characters.", "expected_sources": ["security.md"], "answerable": true}
+{"id": "q32", "question": "What is the API rate limit on the Business plan?", "expected_answer": "3,000 requests per minute.", "expected_sources": ["api-and-limits.md"], "answerable": true}
+{"id": "q33", "question": "What happens when I exceed the API rate limit?", "expected_answer": "The API returns HTTP 429 with a Retry-After header.", "expected_sources": ["api-and-limits.md"], "answerable": true}
+{"id": "q34", "question": "How long are API keys valid?", "expected_answer": "One year; they must be rotated before they expire.", "expected_sources": ["api-and-limits.md"], "answerable": true}
+{"id": "q35", "question": "How long are invite links valid?", "expected_answer": "7 days.", "expected_sources": ["workspace-admin.md"], "answerable": true}
+{"id": "q36", "question": "Is there a Northwind Cloud mobile app for Android?", "expected_answer": "I don't know based on the provided documents.", "expected_sources": [], "answerable": false}
+{"id": "q37", "question": "Is Northwind Cloud HIPAA compliant?", "expected_answer": "I don't know based on the provided documents.", "expected_sources": [], "answerable": false}
+{"id": "q38", "question": "Who is the CEO of Northwind Cloud?", "expected_answer": "I don't know based on the provided documents.", "expected_sources": [], "answerable": false}
+{"id": "q39", "question": "Where is Northwind Cloud's headquarters?", "expected_answer": "I don't know based on the provided documents.", "expected_sources": [], "answerable": false}
+{"id": "q40", "question": "Does Northwind Cloud integrate with Slack?", "expected_answer": "I don't know based on the provided documents.", "expected_sources": [], "answerable": false}

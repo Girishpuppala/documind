@@ -1,0 +1,339 @@
+"""DocuMind API.
+
+POST /chat       talk to Claude, OpenAI or Ollama through one interface
+POST /ask        answer a question from your documents, with citations
+POST /search     see what retrieval finds (no LLM call)
+GET/POST/DELETE  /documents  manage the document set
+"""
+
+import json
+import logging
+import secrets
+import sys
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Literal
+
+import httpx
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from app.config import ProviderName, Settings, get_settings
+from app.db import init_db
+from app.llm import LLM, ChatRequest, ChatResponse, Embedder, ProviderError, StreamChunk, Usage, build_llms
+from app.rag.answer import IDK_ANSWER, build_messages, extract_citations, is_idk
+from app.rag.ingest import SUPPORTED, ingest_bytes
+from app.rag.rerank import build_reranker
+from app.rag.retrieve import Hit, Mode, Retriever
+
+if sys.platform == "win32":  # psycopg's async mode needs the selector event loop on Windows
+    import asyncio
+
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+logger = logging.getLogger("documind")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    s = get_settings()
+    logging.basicConfig(level=s.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(s.request_timeout, connect=10.0)) as client:
+        pool = await init_db(s)
+        embedder = Embedder(client, s)
+        app.state.llms = build_llms(client, s)
+        app.state.pool = pool
+        app.state.embedder = embedder
+        app.state.retriever = Retriever(pool, embedder, build_reranker(client, s), s)
+        logger.info("ready: providers=%s embed=%s/%s rerank=%s",
+                    [n for n, p in app.state.llms.items() if p.configured], s.embed_provider, s.embed_model,
+                    s.rerank_provider)
+        try:
+            yield
+        finally:
+            await pool.close()
+
+
+app = FastAPI(title="DocuMind", version="1.0.0", lifespan=lifespan,
+              description="Docs Q&A with hybrid search, reranking and citations.")
+bearer = HTTPBearer(auto_error=False)
+
+
+def require_api_key(creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+                    s: Settings = Depends(get_settings)) -> None:
+    if s.documind_api_key and (creds is None or not secrets.compare_digest(creds.credentials, s.documind_api_key)):
+        raise HTTPException(401, "invalid or missing API key", headers={"WWW-Authenticate": "Bearer"})
+
+
+def pick_llm(request: Request, provider: str | None, s: Settings) -> LLM:
+    return request.app.state.llms[provider or s.default_provider]
+
+
+@app.exception_handler(ProviderError)
+async def provider_error_handler(_: Request, e: ProviderError):
+    return JSONResponse(status_code=e.status_code, content={"error": {"provider": e.provider, "message": e.message}})
+
+
+def sse(data: dict | BaseModel) -> str:
+    body = data.model_dump_json(exclude_none=True) if isinstance(data, BaseModel) else json.dumps(data)
+    return f"data: {body}\n\n"
+
+
+async def start_stream(gen: AsyncIterator[StreamChunk]) -> tuple[StreamChunk, AsyncIterator[StreamChunk]]:
+    """Get the first chunk before sending headers, so setup errors (missing key, unknown model)
+    come back as a real HTTP status instead of a stream that dies right away."""
+    first = await anext(gen)
+    return first, gen
+
+
+# ---------------------------------------------------------------------------
+# Health + providers
+# ---------------------------------------------------------------------------
+
+
+@app.get("/health")
+async def health(request: Request) -> dict:
+    async with request.app.state.pool.connection() as conn:
+        chunks = (await (await conn.execute("SELECT count(*) FROM chunks")).fetchone())[0]
+    return {"status": "ok", "chunks": chunks}
+
+
+class ProviderInfo(BaseModel):
+    name: ProviderName
+    configured: bool
+    default_model: str
+
+
+@app.get("/providers", response_model=list[ProviderInfo], dependencies=[Depends(require_api_key)])
+async def providers(request: Request):
+    return [ProviderInfo(name=n, configured=p.configured, default_model=p.default_model)
+            for n, p in request.app.state.llms.items()]
+
+
+# ---------------------------------------------------------------------------
+# /chat
+# ---------------------------------------------------------------------------
+
+
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(require_api_key)])
+async def chat(req: ChatRequest, request: Request, s: Settings = Depends(get_settings)):
+    llm = pick_llm(request, req.provider, s)
+    if not req.stream:
+        return await llm.chat(req)
+    first, gen = await start_stream(llm.stream(req))
+
+    async def events() -> AsyncIterator[str]:
+        try:
+            yield sse(first)
+            async for chunk in gen:
+                yield sse(chunk)
+        except ProviderError as e:
+            yield f"event: error\ndata: {json.dumps({'error': {'provider': e.provider, 'message': e.message}})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+# ---------------------------------------------------------------------------
+# /search and /ask
+# ---------------------------------------------------------------------------
+
+
+class Source(BaseModel):
+    number: int
+    chunk_id: int
+    document_id: int
+    source: str
+    title: str
+    page: int | None
+    text: str
+    scores: dict[str, float] = {}
+
+
+def to_sources(hits: list[Hit]) -> list[Source]:
+    return [Source(number=i, chunk_id=h.chunk_id, document_id=h.document_id, source=h.source, title=h.title,
+                   page=h.page, text=h.text, scores={k: round(v, 5) for k, v in h.scores.items()})
+            for i, h in enumerate(hits, start=1)]
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: int | None = Field(None, ge=1, le=50)
+    mode: Mode = "hybrid"
+    rerank: bool = True
+
+
+@app.post("/search", response_model=list[Source], dependencies=[Depends(require_api_key)])
+async def search(req: SearchRequest, request: Request):
+    hits = await request.app.state.retriever.search(req.query, req.top_k, req.mode, req.rerank)
+    return to_sources(hits)
+
+
+def done_event(done: dict) -> dict:
+    """The final SSE event of a streamed /ask: citations, usage and timing."""
+    return {"type": "done", "citations": [c.model_dump() for c in done["citations"]],
+            "invalid_citations": done["invalid_citations"], "idk": done["idk"],
+            "usage": done["usage"].model_dump(), "latency": done["latency"].model_dump()}
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    provider: ProviderName | None = None
+    model: str | None = None
+    top_k: int | None = Field(None, ge=1, le=20, description="Number of sources given to the model")
+    mode: Mode = "hybrid"
+    rerank: bool = True
+    temperature: float | None = Field(None, ge=0, le=2)
+    max_tokens: int | None = Field(None, gt=0)
+    stream: bool = False
+
+
+class Latency(BaseModel):
+    retrieval_ms: int
+    generation_ms: int
+    total_ms: int
+
+
+class AskResponse(BaseModel):
+    answer: str
+    idk: bool = Field(description="True when the answer says the documents don't cover the question")
+    citations: list[Source] = Field(description="Sources the answer actually cites, in order of first use")
+    sources: list[Source] = Field(description="Every source given to the model")
+    invalid_citations: list[int] = Field(description="Cited numbers that matched no source (a warning sign)")
+    provider: ProviderName
+    model: str
+    usage: Usage
+    latency: Latency
+    retrieval: dict
+
+
+@app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_api_key)],
+          responses={200: {"content": {"text/event-stream": {}}, "description": "JSON, or SSE when stream=true"}})
+async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_settings)):
+    t0 = time.perf_counter()
+    llm = pick_llm(request, req.provider, s)
+    llm.ensure_configured()
+    retriever: Retriever = request.app.state.retriever
+    hits = await retriever.search(req.question, req.top_k, req.mode, req.rerank)
+    t1 = time.perf_counter()
+    sources = to_sources(hits)
+    retrieval_info = {"mode": req.mode, "reranker": retriever.reranker.name if req.rerank else "none",
+                      "top_k": req.top_k or s.top_k}
+    chat_req = ChatRequest(provider=llm.name, model=req.model, messages=build_messages(req.question, hits),
+                           temperature=req.temperature, max_tokens=req.max_tokens)
+
+    def finish(answer: str, usage: Usage, model: str, t2: float) -> dict:
+        valid, invalid = extract_citations(answer, len(sources))
+        latency = Latency(retrieval_ms=round((t1 - t0) * 1000), generation_ms=round((t2 - t1) * 1000),
+                          total_ms=round((t2 - t0) * 1000))
+        logger.info("ask provider=%s model=%s sources=%d cited=%s tokens_in=%s tokens_out=%s latency_ms=%s",
+                    llm.name, model, len(sources), valid, usage.input_tokens, usage.output_tokens, latency.total_ms)
+        return {"citations": [sources[n - 1] for n in valid], "invalid_citations": invalid,
+                "idk": is_idk(answer) or not sources, "usage": usage, "latency": latency}
+
+    # Nothing indexed matched: don't spend tokens, just say so.
+    if not hits:
+        model = req.model or llm.default_model
+        if req.stream:
+            async def empty() -> AsyncIterator[str]:
+                yield sse({"type": "sources", "sources": []})
+                yield sse({"type": "delta", "delta": IDK_ANSWER})
+                yield sse(done_event(finish(IDK_ANSWER, Usage(), model, time.perf_counter())))
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(empty(), media_type="text/event-stream")
+        return AskResponse(answer=IDK_ANSWER, sources=[], provider=llm.name, model=model, retrieval=retrieval_info,
+                           **finish(IDK_ANSWER, Usage(), model, time.perf_counter()))
+
+    if not req.stream:
+        resp = await llm.chat(chat_req)
+        return AskResponse(answer=resp.content, sources=sources, provider=llm.name, model=resp.model,
+                           retrieval=retrieval_info, **finish(resp.content, resp.usage, resp.model, time.perf_counter()))
+
+    first, gen = await start_stream(llm.stream(chat_req))
+
+    async def events() -> AsyncIterator[str]:
+        parts: list[str] = []
+        usage = Usage()
+        yield sse({"type": "sources", "sources": [x.model_dump() for x in sources], "retrieval": retrieval_info})
+        try:
+            chunk = first
+            while True:
+                if chunk.delta:
+                    parts.append(chunk.delta)
+                    yield sse({"type": "delta", "delta": chunk.delta})
+                if chunk.done:
+                    usage = chunk.usage or usage
+                    break
+                chunk = await anext(gen)
+        except ProviderError as e:
+            yield sse({"type": "error", "error": {"provider": e.provider, "message": e.message}})
+            yield "data: [DONE]\n\n"
+            return
+        yield sse(done_event(finish("".join(parts), usage, req.model or llm.default_model, time.perf_counter())))
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+# ---------------------------------------------------------------------------
+# /documents
+# ---------------------------------------------------------------------------
+
+
+class DocumentInfo(BaseModel):
+    id: int
+    source: str
+    title: str
+    chunks: int
+    created_at: str
+
+
+@app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(require_api_key)])
+async def list_documents(request: Request):
+    async with request.app.state.pool.connection() as conn:
+        rows = await (await conn.execute(
+            "SELECT id, source, title, chunk_count, created_at FROM documents ORDER BY source")).fetchall()
+    return [DocumentInfo(id=r[0], source=r[1], title=r[2], chunks=r[3], created_at=r[4].isoformat()) for r in rows]
+
+
+class UploadResult(BaseModel):
+    file: str
+    status: Literal["added", "updated", "unchanged", "failed"]
+    document_id: int | None = None
+    chunks: int | None = None
+    error: str | None = None
+
+
+@app.post("/documents", response_model=list[UploadResult], dependencies=[Depends(require_api_key)])
+async def upload_documents(request: Request, files: list[UploadFile] = File(...),
+                           s: Settings = Depends(get_settings)):
+    results: list[UploadResult] = []
+    for f in files:
+        name = f.filename or "upload.txt"
+        data = await f.read(s.max_upload_mb * 1024 * 1024 + 1)
+        if len(data) > s.max_upload_mb * 1024 * 1024:
+            results.append(UploadResult(file=name, status="failed", error=f"larger than {s.max_upload_mb} MB"))
+            continue
+        try:
+            r = await ingest_bytes(request.app.state.pool, request.app.state.embedder, s, name, data)
+            results.append(UploadResult(file=name, status=r.status, document_id=r.document_id, chunks=r.chunks))
+        except ProviderError:
+            raise  # embedding service down: a clear HTTP error beats a per-file failure
+        except Exception as e:
+            results.append(UploadResult(file=name, status="failed", error=str(e)))
+    if results and all(r.status == "failed" for r in results):
+        raise HTTPException(400, {"message": f"no files ingested. Supported: {', '.join(sorted(SUPPORTED))}",
+                                  "results": [r.model_dump() for r in results]})
+    return results
+
+
+@app.delete("/documents/{document_id}", dependencies=[Depends(require_api_key)])
+async def delete_document(document_id: int, request: Request) -> dict:
+    async with request.app.state.pool.connection() as conn:
+        cur = await conn.execute("DELETE FROM documents WHERE id = %s", (document_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "document not found")
+    return {"deleted": document_id}
