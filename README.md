@@ -15,7 +15,9 @@ Ask questions about a set of documents and get answers with citations, plus an e
 - **Clean chat UI** (Streamlit): starter questions, numbered citation chips, source cards that open to the passage with the key sentence highlighted, and settings tucked into menus
 - Postgres + pgvector, Docker, and a one-click Render deploy
 
-> *Demo video and live link: add yours here.*
+**▶ Live demo: [documind-ui-fp79.onrender.com](https://documind-ui-fp79.onrender.com)**: ask anything about the 2,840-page USCIS Policy Manual. It runs on free hosting, so the first visit after a quiet spell can take up to a minute to wake up.
+
+**Eval results:** 98% correct on 40 questions (33 of 34 answerable, 6 of 6 "I don't know" cases), every answer cited, about 1.5¢ and 6 s per answer. [Details below](#evals).
 
 ## How it works
 
