@@ -75,7 +75,9 @@ def env(monkeypatch):
     values = {"DATABASE_URL": TEST_DB, "EMBED_DIM": str(DIM), "EMBED_MODEL": "fake-embed",
               "EMBED_PROVIDER": "ollama", "OLLAMA_BASE_URL": OLLAMA, "OLLAMA_DEFAULT_MODEL": "llama-test",
               "RERANK_PROVIDER": "none", "DEFAULT_PROVIDER": "ollama", "DOCUMIND_API_KEY": "",
-              "ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": "", "CHUNK_TOKENS": "200"}
+              "ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": "", "CHUNK_TOKENS": "200",
+              "UPLOADS_ENABLED": "true", "RATE_LIMIT_PER_MINUTE": "0", "RATE_LIMIT_PER_DAY": "0",
+              "RATE_LIMIT_GLOBAL_PER_DAY": "0", "QUERY_REWRITE": "false"}
     for k, v in values.items():
         monkeypatch.setenv(k, v)
     get_settings.cache_clear()
@@ -125,6 +127,10 @@ def test_long_paragraph_is_split():
 
 def test_clean_and_load():
     assert clean_text("data-\nbase   is\n\n\n\nfast") == "database is\n\nfast"
+    assert clean_text("file Form I-\n765 as an F-\n1 student") == "file Form I-765 as an F-1 student"
+    assert clean_text("practical training.[59] The student[60], and (OPT)[61]") == \
+        "practical training. The student, and (OPT)"
+    assert clean_text("[3] stays when it starts a line") == "[3] stays when it starts a line"
     html = b"<html><title>Guide</title><nav>Menu</nav><main><p>Hello <b>there</b></p></main><script>x()</script></html>"
     doc = load_bytes("guide.html", html)
     assert doc.title == "Guide" and "Hello" in doc.pages[0] and "Menu" not in doc.pages[0]
@@ -193,8 +199,10 @@ def test_ask_returns_cited_answer(client, router):
     assert body["idk"] is False
     assert len(body["sources"]) == 5
     assert body["citations"][0]["number"] == 1
-    assert body["citations"][0]["source"] == body["sources"][0]["source"] == "billing-and-refunds.md"
-    assert body["usage"] == {"input_tokens": 100, "output_tokens": 12}
+    assert body["citations"][0]["chunk_id"] == body["sources"][0]["chunk_id"]  # [1] maps to source 1
+    refunds = [x for x in body["sources"] if (x["section"] or "").endswith("Refunds")]
+    assert refunds and refunds[0]["source"] == "billing-and-refunds.md"
+    assert body["usage"] == {"input_tokens": 100, "output_tokens": 12, "cost_usd": 0.0}  # Ollama is free
     assert body["latency"]["total_ms"] >= body["latency"]["retrieval_ms"]
     # The prompt sent to the model contains numbered sources and the question
     sent = json.loads(router.routes[-1].calls[0].request.content)
@@ -232,7 +240,7 @@ def test_ask_streaming(client, router):
     assert "".join(e["delta"] for e in events if e["type"] == "delta") == "Backups run every 6 hours [1]."
     done = events[-1]
     assert done["type"] == "done" and done["citations"][0]["number"] == 1
-    assert done["usage"] == {"input_tokens": 50, "output_tokens": 8}
+    assert done["usage"] == {"input_tokens": 50, "output_tokens": 8, "cost_usd": 0.0}
     assert r.text.rstrip().endswith("data: [DONE]")
 
 
@@ -273,20 +281,22 @@ def test_cohere_reranker_reorders(env, router):
     env.setenv("RERANK_PROVIDER", "cohere")
     env.setenv("COHERE_API_KEY", "co-test")
     get_settings.cache_clear()
+    sent: list[list[str]] = []
 
     def rerank(request):
         docs = json.loads(request.content)["documents"]
-        # Put whichever passage mentions "Singapore" first
-        scores = [(i, 0.99 if "Singapore" in d else 0.01 * i) for i, d in enumerate(docs)]
-        return respx.MockResponse(200, json={"results": [{"index": i, "relevance_score": s} for i, s in scores]})
+        sent.append(docs)
+        # Reverse the order: the candidate sent last should come back first
+        return respx.MockResponse(200, json={"results": [
+            {"index": i, "relevance_score": round(0.01 * (i + 1), 3)} for i in range(len(docs))]})
 
     route = router.post("https://api.cohere.com/v2/rerank").mock(side_effect=rerank)
     from app.main import app
     with TestClient(app) as c:
         upload_samples(c)
         hits = c.post("/search", json={"query": "pricing plans", "top_k": 3}).json()
-        assert "Singapore" in hits[0]["text"] and hits[0]["scores"]["rerank"] == 0.99
-        assert route.called
+        assert hits[0]["text"] == sent[0][-1] and hits[0]["scores"]["rerank"] == round(0.01 * len(sent[0]), 3)
+        assert [h["scores"]["rerank"] for h in hits] == sorted([h["scores"]["rerank"] for h in hits], reverse=True)
         assert c.post("/search", json={"query": "pricing plans", "rerank": False}).status_code == 200
         assert route.call_count == 1  # rerank=false skips the reranker
 
@@ -362,3 +372,417 @@ def test_eval_set_is_well_formed():
     names = {p.name for p in SAMPLE.iterdir()}
     for it in items:
         assert set(it["expected_sources"]) <= names, it["id"]
+
+
+# ---- tools, cost, rate limits, uploads switch ----------------------------------
+
+from app.costs import cost_usd  # noqa: E402
+from app.llm import Usage  # noqa: E402
+from app.ratelimit import RateLimiter  # noqa: E402
+from app.tools import calculate, current_date, run_tool  # noqa: E402
+
+
+def test_calculator_is_safe_and_correct():
+    assert calculate("(1250 * 12) / 52") == 288.4615384615
+    assert calculate("2 ** 10 + sqrt(16) - abs(-3)") == 1025
+    assert calculate("7 // 2 + 7 % 2") == 4
+    assert calculate("2^3") == 8
+    for bad in ["__import__('os').system('ls')", "open('x')", "a + 1", "2 ** 100000", "[1, 2]"]:
+        assert run_tool("calculator", {"expression": bad}).startswith("error"), bad
+    assert run_tool("calculator", {"expression": "1/0"}).startswith("error")
+
+
+def test_current_date_tool():
+    d = current_date("America/Indianapolis")
+    assert len(d["date"]) == 10 and d["timezone"] == "America/Indianapolis" and d["weekday"]
+    assert json.loads(run_tool("get_current_date", {}))["timezone"] == "UTC"
+    assert run_tool("get_current_date", {"timezone": "Mars/Base"}).startswith("error")
+    assert run_tool("nope", {}).startswith("error")
+
+
+def test_cost_calculation(env):
+    s = get_settings()
+    assert cost_usd("anthropic", "claude-sonnet-5-5", Usage(input_tokens=1_000_000, output_tokens=100_000), s) == 3.0
+    assert cost_usd("anthropic", "claude-sonnet-5-5-20261001", Usage(input_tokens=500_000, output_tokens=0), s) == 1.0
+    assert cost_usd("openai", "unknown-model", Usage(input_tokens=10, output_tokens=10), s) is None
+    assert cost_usd("ollama", "llama3.2", Usage(input_tokens=10, output_tokens=10), s) == 0.0
+
+
+def test_rate_limiter_windows():
+    rl = RateLimiter(per_minute=2, per_day=3, global_per_day=0)
+    assert rl.hit("a") is None and rl.hit("a") is None
+    retry, reason = rl.hit("a")
+    assert "minute" in reason and 1 <= retry <= 61
+    assert rl.hit("b") is None  # other visitors are separate
+    g = RateLimiter(global_per_day=2)
+    assert g.hit("x") is None and g.hit("y") is None
+    assert "daily" in g.hit("z")[1]
+    assert RateLimiter().hit("anyone") is None  # all zero = off
+
+
+def test_rate_limit_and_uploads_switch_on_the_api(env, router):
+    env.setenv("RATE_LIMIT_PER_MINUTE", "2")
+    env.setenv("UPLOADS_ENABLED", "false")
+    get_settings.cache_clear()
+    mock_chat(router, "Hi")
+    from app.main import app
+    with TestClient(app) as c:
+        assert c.get("/health").json()["uploads_enabled"] is False
+        r = c.post("/documents", files=[("files", ("a.md", b"# A\n\ntext"))])
+        assert r.status_code == 403
+        body = {"messages": [{"role": "user", "content": "hi"}]}
+        assert c.post("/chat", json=body).status_code == 200
+        assert c.post("/chat", json=body).status_code == 200
+        r = c.post("/chat", json=body)
+        assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1
+        # A different visitor (as the UI reports via X-Forwarded-For) isn't affected
+        assert c.post("/chat", json=body, headers={"X-Forwarded-For": "203.0.113.9"}).status_code in (200, 429)
+
+
+def test_chat_tools_with_claude(env, router):
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    replies = iter([
+        {"model": "claude-sonnet-5-5", "stop_reason": "tool_use", "usage": {"input_tokens": 300, "output_tokens": 40},
+         "content": [{"type": "text", "text": "Let me calculate."},
+                     {"type": "tool_use", "id": "tu_1", "name": "calculator", "input": {"expression": "17 * 23"}}]},
+        {"model": "claude-sonnet-5-5", "stop_reason": "end_turn", "usage": {"input_tokens": 360, "output_tokens": 10},
+         "content": [{"type": "text", "text": "17 × 23 = 391."}]},
+    ])
+    route = router.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=lambda req: respx.MockResponse(200, json=next(replies)))
+    from app.main import app
+    with TestClient(app) as c:
+        r = c.post("/chat", json={"provider": "anthropic", "use_tools": True,
+                                  "messages": [{"role": "user", "content": "What is 17 times 23?"}]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["content"] == "17 × 23 = 391."
+    assert body["tool_calls"] == [{"name": "calculator", "arguments": {"expression": "17 * 23"}, "result": "391"}]
+    assert body["usage"]["input_tokens"] == 660 and body["usage"]["output_tokens"] == 50
+    assert body["usage"]["cost_usd"] == round(660 * 2 / 1e6 + 50 * 10 / 1e6, 6)
+    first, second = (json.loads(call.request.content) for call in route.calls)
+    assert {t["name"] for t in first["tools"]} == {"calculator", "get_current_date"}
+    assert second["messages"][-1]["content"][0] == {"type": "tool_result", "tool_use_id": "tu_1", "content": "391"}
+
+
+def test_chat_tools_with_openai(env, router):
+    env.setenv("OPENAI_API_KEY", "sk-test")
+    get_settings.cache_clear()
+    replies = iter([
+        {"model": "gpt-5.6-sol", "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+         "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [
+             {"id": "call_1", "type": "function",
+              "function": {"name": "get_current_date", "arguments": '{"timezone": "America/Indianapolis"}'}}]}}]},
+        {"model": "gpt-5.6-sol", "usage": {"prompt_tokens": 150, "completion_tokens": 15},
+         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Today is Monday."}}]},
+    ])
+    route = router.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=lambda req: respx.MockResponse(200, json=next(replies)))
+    from app.main import app
+    with TestClient(app) as c:
+        body = c.post("/chat", json={"provider": "openai", "use_tools": True,
+                                     "messages": [{"role": "user", "content": "What day is it?"}]}).json()
+    assert body["content"] == "Today is Monday."
+    assert body["tool_calls"][0]["name"] == "get_current_date"
+    assert json.loads(body["tool_calls"][0]["result"])["timezone"] == "America/Indianapolis"
+    sent = json.loads(route.calls[1].request.content)
+    assert sent["messages"][-1]["role"] == "tool" and sent["messages"][-1]["tool_call_id"] == "call_1"
+    assert sent["tools"][0]["type"] == "function"
+
+
+def test_chat_tools_with_ollama_and_tool_errors(env, router):
+    replies = iter([
+        {"model": "llama-test", "done": True, "prompt_eval_count": 50, "eval_count": 9,
+         "message": {"role": "assistant", "content": "",
+                     "tool_calls": [{"function": {"name": "calculator", "arguments": {"expression": "1/0"}}}]}},
+        {"model": "llama-test", "done": True, "done_reason": "stop", "prompt_eval_count": 60, "eval_count": 7,
+         "message": {"role": "assistant", "content": "You can't divide by zero."}},
+    ])
+    route = router.post(f"{OLLAMA}/api/chat").mock(side_effect=lambda req: respx.MockResponse(200, json=next(replies)))
+    from app.main import app
+    with TestClient(app) as c:
+        body = c.post("/chat", json={"use_tools": True, "messages": [{"role": "user", "content": "1/0?"}]}).json()
+    assert body["content"] == "You can't divide by zero."
+    assert body["tool_calls"][0]["result"].startswith("error")  # the error went back to the model
+    assert json.loads(route.calls[1].request.content)["messages"][-1]["role"] == "tool"
+    assert body["usage"]["cost_usd"] == 0.0
+
+
+def test_chat_tools_reject_streaming(client):
+    r = client.post("/chat", json={"use_tools": True, "stream": True, "messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 400
+
+
+# ---- sharper answers: cleanup, sections, neighbors ----------------------------
+
+from app.rag import ingest as ingest_mod  # noqa: E402
+from app.rag.ingest import (SectionTracker, chunk_document, document_units, embedding_text,  # noqa: E402
+                            remove_repeated_lines, LoadedDoc)
+
+MANUAL_LIKE = [
+    "Volume 2 - Nonimmigrants\nPart F - Students (F, M)\nChapter 5 - Practical Training\nA. General\n"
+    "Practical training is employment directly related to a student's major area of study.\n[1]\n"
+    "12/11/26, 12:43 PM Policy Manual | USCIS\nhttps://www.uscis.gov/book/export/html/68600 1/4",
+    "B. F-1 Student Curricular Practical Training\nCPT must be an integral part of an established curriculum.\n"
+    "To participate in CPT, students must:\n1. Have completed one full academic year\n"
+    "12/11/26, 12:43 PM Policy Manual | USCIS\nhttps://www.uscis.gov/book/export/html/68600 2/4",
+    "C. F-1 Student Optional Practical Training\n2. Post-Completion OPT\n"
+    "A student may apply no earlier than 90 days before the program end date.\n"
+    "12/11/26, 12:43 PM Policy Manual | USCIS\nhttps://www.uscis.gov/book/export/html/68600 3/4",
+    "Footnotes\n[^ 7] See 8 CFR 214.2(f)(10).\nPart G - Exchange Visitors\nExchange visitor rules start here.\n"
+    "12/11/26, 12:43 PM Policy Manual | USCIS\nhttps://www.uscis.gov/book/export/html/68600 4/4",
+]
+
+
+def test_repeated_page_headers_and_footers_are_removed():
+    cleaned = remove_repeated_lines(MANUAL_LIKE)
+    joined = "\n".join(cleaned)
+    assert "PM Policy Manual" not in joined and "book/export" not in joined
+    assert "Practical training is employment" in joined
+
+
+def test_sections_follow_the_headings():
+    units = document_units(MANUAL_LIKE, max_words=300, paged=True)
+    where = {u.text[:25]: (u.section, u.page) for u in units}
+    general = where["Practical training is emp"]
+    assert general == ("Volume 2 - Nonimmigrants › Part F - Students (F, M) › Chapter 5 - Practical Training › "
+                       "A. General", 1)
+    assert where["A student may apply no ea"][0].endswith("C. F-1 Student Optional Practical Training › "
+                                                          "2. Post-Completion OPT")
+    # "1. Have completed one full academic year" is a list item, not a heading
+    cpt = next(u for u in units if "To participate in CPT" in u.text)
+    assert "1. Have completed one full academic year" in cpt.text
+    assert cpt.section.endswith("B. F-1 Student Curricular Practical Training")
+    assert where["Footnote 7: See 8 CFR 214"][0].endswith("Chapter 5 - Practical Training › Footnotes")
+    assert where["Exchange visitor rules st"][0] == "Volume 2 - Nonimmigrants › Part G - Exchange Visitors"
+    assert not any(u.text == "[1]" for u in units)  # lone footnote markers dropped
+
+
+def test_breadcrumbs_and_markdown_headings():
+    t = SectionTracker()
+    assert t.breadcrumb("Home > Policy Manual > Volume 2 - Nonimmigrants > Part F - Students (F, M) >")
+    assert t.current == "Volume 2 - Nonimmigrants › Part F - Students (F, M)"
+    md = document_units(["# Guide\n\nIntro text here.\n\n## Refunds\n\nRefunds take 5 days."], 300, paged=False)
+    assert [u.section for u in md if u.text.startswith("Refunds take")] == ["Guide › Refunds"]
+
+
+def test_chunks_stay_inside_one_section_and_embed_their_heading(env):
+    long_a = "\n\n".join(f"Rule A{i}. " + "alpha " * 60 for i in range(6))
+    long_b = "\n\n".join(f"Rule B{i}. " + "beta " * 60 for i in range(6))
+    doc = LoadedDoc("Guide", [f"# Guide\n\n## Section A\n\n{long_a}\n\n## Section B\n\n{long_b}"])
+    chunks = chunk_document(doc, get_settings())
+    for c in chunks:
+        assert not ("alpha" in c.text and "beta" in c.text)  # never mixes the two sections
+    assert {c.section for c in chunks} == {"Guide › Section A", "Guide › Section B"}
+    assert embedding_text("Guide", chunks[0]).startswith("Guide\nGuide › Section A\n\n")
+
+
+def test_neighbors_add_surrounding_text_without_repeats(client):
+    body = "\n\n".join(f"Paragraph {i}: " + " ".join(f"w{i}x{j}" for j in range(70)) for i in range(8))
+    doc = f"# Handbook\n\n## Leave\n\n{body}\n\n## Other\n\nUnrelated text about parking permits and lots."
+    assert client.post("/documents", files=[("files", ("handbook.md", doc.encode()))]).status_code == 200
+    hits = client.post("/search", json={"query": "w4x10 w4x11 paragraph 4", "top_k": 1, "mode": "keyword"}).json()
+    h = hits[0]
+    assert "w4x10" in h["text"] and h["section"] == "Handbook › Leave"
+    assert h["context_before"] and h["context_after"]
+    assert h["context_before"][-40:] not in h["text"][:200]  # overlap isn't shown twice
+    assert "parking" not in h["context_after"]  # never pulls in another section
+
+
+def test_prompt_includes_section_and_context(client, router):
+    upload_samples(client)
+    mock_chat(router, "Backups run every 6 hours [1].")
+    client.post("/ask", json={"question": "How often are backups taken?"})
+    prompt = json.loads(router.routes[-1].calls[0].request.content)["messages"][1]["content"]
+    assert "Section: Security and Data Protection › Backups" in prompt
+
+
+def test_new_ingest_version_reprocesses_files(client, monkeypatch):
+    assert {r["status"] for r in upload_samples(client)} == {"added"}
+    assert {r["status"] for r in upload_samples(client)} == {"unchanged"}
+    monkeypatch.setattr(ingest_mod, "INGEST_VERSION", ingest_mod.INGEST_VERSION + 1)
+    assert {r["status"] for r in upload_samples(client)} == {"updated"}
+
+
+def test_old_database_is_upgraded_in_place(env, router):
+    """A database made by the first version of DocuMind keeps its data and gains the new column."""
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
+        conn.execute(f"""
+            CREATE TABLE documents (id SERIAL PRIMARY KEY, source TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+                content_hash TEXT NOT NULL, chunk_count INTEGER NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+            CREATE TABLE chunks (id BIGSERIAL PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES documents(id)
+                ON DELETE CASCADE, chunk_index INTEGER NOT NULL, page INTEGER, text TEXT NOT NULL,
+                tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
+                embedding VECTOR({DIM}) NOT NULL);
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta VALUES ('embed_model', 'fake-embed'), ('embed_dim', '{DIM}');
+            INSERT INTO documents (source, title, content_hash, chunk_count) VALUES ('old.md', 'Old', 'h', 1);
+            INSERT INTO chunks (document_id, chunk_index, text, embedding)
+                VALUES (1, 0, 'Legacy refunds take thirty days', '[{",".join(["0.1"] * DIM)}]');
+        """)
+    from app.main import app
+    with TestClient(app) as c:
+        hits = c.post("/search", json={"query": "legacy refunds", "mode": "keyword"}).json()
+        assert hits[0]["text"] == "Legacy refunds take thirty days" and hits[0]["section"] is None
+    with psycopg.connect(TEST_DB) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "2"
+
+
+# ---- query understanding ---------------------------------------------------------
+
+from app.rag.query import normalize_query  # noqa: E402
+from app.rag.retrieve import query_tokens  # noqa: E402
+
+
+def test_shorthand_becomes_official_terms():
+    assert normalize_query("when can i file for a h1b visa?") == "when can i file for a H-1B visa?"
+    assert normalize_query("f1 student, i765 and i 20") == "F-1 student, I-765 and I-20"
+    assert normalize_query("l1a or o1?") == "L-1A or O-1?"
+    assert normalize_query("what is an ead") == "what is an ead (employment authorization document)"
+    assert query_tokens("H-1B cap-subject petition") == ["h-1b", "cap-subject", "petition"]
+    assert query_tokens("'; DROP TABLE chunks; --") == ["drop", "table", "chunks"]
+
+
+def test_keyword_search_weights_rare_words(client):
+    common = "\n\n".join(f"## Visa topic {i}\n\nGeneral visa filing information number {i}." for i in range(8))
+    rare = "## Cap petitions\n\nAn employer can file an H-1B cap-subject petition starting April 1."
+    client.post("/documents", files=[("files", ("visas.md", f"# Visas\n\n{common}\n\n{rare}".encode()))])
+    hits = client.post("/search", json={"query": "when can i file for a h1b visa", "mode": "keyword", "top_k": 3}).json()
+    assert "H-1B cap-subject" in hits[0]["text"]  # rare "H-1B" beats common "visa" and "file"
+
+
+def test_query_rewrite_feeds_search_and_cost(env, router):
+    env.setenv("QUERY_REWRITE", "true")
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    calls = []
+
+    def anthropic(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if body["model"] == "claude-haiku-5-5":  # the rewrite call uses the small model
+            return respx.MockResponse(200, json={"model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                "usage": {"input_tokens": 200, "output_tokens": 30},
+                "content": [{"type": "text", "text": '{"queries": ["data backup frequency retention"]}'}]})
+        return respx.MockResponse(200, json={"model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 50},
+            "content": [{"type": "text", "text": "The documents don't mention snapshots. Backups run every 6 hours [1]."}]})
+
+    router.post("https://api.anthropic.com/v1/messages").mock(side_effect=anthropic)
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        body = c.post("/ask", json={"question": "how often r snapshots", "provider": "anthropic"}).json()
+    assert body["retrieval"]["search_queries"] == ["data backup frequency retention"]
+    assert [x["model"] for x in calls] == ["claude-haiku-5-5", "claude-sonnet-5-5"]
+    assert body["usage"]["input_tokens"] == 1200 and body["usage"]["output_tokens"] == 80
+    expected = round(200 * 0.10 / 1e6 + 30 * 0.50 / 1e6 + 1000 * 2 / 1e6 + 50 * 10 / 1e6, 6)
+    assert abs(body["usage"]["cost_usd"] - expected) < 1e-6
+    # A partial answer with a citation is an answer, not "I don't know"
+    assert body["idk"] is False and body["citations"]
+
+
+def test_query_rewrite_failure_falls_back(env, router):
+    env.setenv("QUERY_REWRITE", "true")
+    get_settings.cache_clear()
+    replies = iter(["not json at all", "Backups run every 6 hours [1]."])
+    router.post(f"{OLLAMA}/api/chat").mock(side_effect=lambda req: respx.MockResponse(200, json={
+        "model": "llama-test", "message": {"content": next(replies)}, "done": True,
+        "prompt_eval_count": 10, "eval_count": 5}))
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        body = c.post("/ask", json={"question": "How often are backups taken?"}).json()
+    assert body["retrieval"]["search_queries"] == [] and body["answer"].startswith("Backups")
+
+
+def test_ask_on_empty_index_skips_rewrite_too(env, router):
+    env.setenv("QUERY_REWRITE", "true")
+    get_settings.cache_clear()
+    chat = mock_chat(router, "should not be called")
+    from app.main import app
+    with TestClient(app) as c:
+        assert c.post("/ask", json={"question": "anything?"}).json()["idk"] is True
+    assert not chat.called
+
+
+# ---- asking about specific documents --------------------------------------------
+
+from app.rag.query import is_broad  # noqa: E402
+
+RESUME = (b"# Jane Doe Resume\n\n## Experience\n\nData engineer at Acme since 2022, building Python pipelines.\n\n"
+          b"## Education\n\nMS in Computer Science, 2021.\n\n## Skills\n\nPython, SQL, FastAPI, Docker.")
+
+
+def upload(client, name: str, data: bytes) -> int:
+    r = client.post("/documents", files=[("files", (name, data))])
+    assert r.status_code == 200, r.text
+    return r.json()[0]["document_id"]
+
+
+def test_broad_question_detection():
+    for q in ["what does teh uploaded document says", "summarize my resume", "key points?", "what is this file about"]:
+        assert is_broad(q), q
+    for q in ["When can I apply for OPT?", "what does OPT stand for", "what is the cap-gap extension"]:
+        assert not is_broad(q), q
+
+
+def test_search_can_be_limited_to_one_document(client):
+    upload_samples(client)
+    resume_id = upload(client, "resume.md", RESUME)
+    for mode in ["vector", "keyword", "hybrid"]:
+        hits = client.post("/search", json={"query": "Python pipelines and backups", "mode": mode,
+                                            "document_ids": [resume_id]}).json()
+        assert hits and {h["document_id"] for h in hits} == {resume_id}, mode
+
+
+def test_small_document_is_read_whole(client, router):
+    upload_samples(client)
+    resume_id = upload(client, "resume.md", RESUME)
+    chat = mock_chat(router, "Jane is a data engineer at Acme [1] with an MS in Computer Science [2].")
+    body = client.post("/ask", json={"question": "what does teh uploaded document says",
+                                     "document_ids": [resume_id]}).json()
+    assert body["retrieval"]["scope"] == "whole_document"
+    assert {s["source"] for s in body["sources"]} == {"resume.md"}
+    texts = " ".join(s["text"] for s in body["sources"])
+    assert "Acme" in texts and "Docker" in texts  # every part of the document, not a search sample
+    prompt = json.loads(chat.calls[-1].request.content)["messages"][1]["content"]
+    assert prompt.startswith("The sources below are the complete text of: Jane Doe Resume.")
+    assert body["idk"] is False
+
+
+def test_broad_question_on_big_document_gets_an_overview(env, router):
+    env.setenv("WHOLE_DOC_CHUNKS", "3")
+    env.setenv("OVERVIEW_CHUNKS", "4")
+    get_settings.cache_clear()
+    big = "# Handbook\n\n" + "\n\n".join(f"## Topic {i}\n\n" + f"Rule {i} text. " * 80 for i in range(12))
+    mock_chat(router, "Overview [1].")
+    from app.main import app
+    with TestClient(app) as c:
+        doc_id = upload(c, "handbook.md", big.encode())
+        body = c.post("/ask", json={"question": "summarize this document", "document_ids": [doc_id]}).json()
+        assert body["retrieval"]["scope"] == "overview" and len(body["sources"]) == 4
+        sections = [s["section"] for s in body["sources"]]
+        assert sections[0].endswith("Topic 0") and sections[-1].endswith("Topic 11")  # spread start to end
+        specific = c.post("/ask", json={"question": "What is rule 7?", "document_ids": [doc_id]}).json()
+        assert specific["retrieval"]["scope"] == "search"
+        assert {s["source"] for s in specific["sources"]} == {"handbook.md"}
+
+
+def test_cut_off_answers_are_flagged(client, router):
+    upload_samples(client)
+    router.post(f"{OLLAMA}/api/chat").respond(json={
+        "model": "llama-test", "message": {"content": "A very long answer that stops mid"}, "done": True,
+        "done_reason": "length", "prompt_eval_count": 10, "eval_count": 1500})
+    body = client.post("/ask", json={"question": "How often are backups taken?"}).json()
+    assert body["truncated"] is True
+    sent = json.loads(router.routes[-1].calls[0].request.content)
+    assert sent["options"]["num_predict"] == 1500  # longer default answer limit
+
+
+def test_unknown_document_id_answers_idk(client, router):
+    upload_samples(client)
+    chat = mock_chat(router, "should not be called")
+    body = client.post("/ask", json={"question": "anything", "document_ids": [99999]}).json()
+    assert body["idk"] is True and not chat.called

@@ -1,0 +1,55 @@
+# Render Blueprint: deploys the API and the UI as two free web services from this repo.
+# Render dashboard -> New -> Blueprint -> pick this repo. It asks for the secret values below.
+# The database is Neon (or Supabase), not Render: paste its connection string as DATABASE_URL.
+services:
+  - type: web
+    name: documind-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      # Secrets: Render asks for these when you create the Blueprint
+      - key: DATABASE_URL          # Neon connection string (postgresql://...?sslmode=require)
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY        # used for embeddings (Ollama doesn't run on Render)
+        sync: false
+      # Cloud settings
+      - key: DEFAULT_PROVIDER
+        value: anthropic
+      - key: OLLAMA_ENABLED
+        value: "false"
+      - key: EMBED_PROVIDER
+        value: openai
+      - key: EMBED_MODEL
+        value: text-embedding-3-small
+      - key: EMBED_DIM
+        value: "1536"
+      - key: RERANK_PROVIDER       # the free plan has 512 MB RAM: skip the local reranker model
+        value: none
+      - key: UPLOADS_ENABLED       # strangers can't add or delete documents
+        value: "false"
+      # Every question costs money: limits per visitor and for everyone together
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "5"
+      - key: RATE_LIMIT_PER_DAY
+        value: "30"
+      - key: RATE_LIMIT_GLOBAL_PER_DAY
+        value: "300"
+
+  - type: web
+    name: documind-ui
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: SERVICE
+        value: ui
+      - key: API_HOST              # the API's public address, filled in by Render
+        fromService:
+          type: web
+          name: documind-api
+          envVarKey: RENDER_EXTERNAL_HOSTNAME

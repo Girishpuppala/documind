@@ -29,8 +29,10 @@ CREATE TABLE IF NOT EXISTS chunks (
     document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL,
     page INTEGER,
+    section TEXT,                     -- heading path, e.g. "Volume 2 - ... › Part F - ... › Chapter 5 - ..."
     text TEXT NOT NULL,
-    tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,  -- keyword search
+    -- keyword search over the heading path and the text
+    tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', coalesce(section, '') || ' ' || text)) STORED,
     embedding VECTOR({dim}) NOT NULL                                           -- vector search
 );
 
@@ -39,6 +41,18 @@ CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING GIN (tsv);
 CREATE INDEX IF NOT EXISTS chunks_embedding_idx ON chunks USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+SCHEMA_VERSION = "2"
+
+# Upgrades a database created by an earlier version of DocuMind, keeping its data.
+MIGRATE_TO_2 = """
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS section TEXT;
+ALTER TABLE chunks DROP COLUMN IF EXISTS tsv;
+ALTER TABLE chunks ADD COLUMN tsv TSVECTOR
+    GENERATED ALWAYS AS (to_tsvector('english', coalesce(section, '') || ' ' || text)) STORED;
+CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING GIN (tsv);
 """
 
 
@@ -65,6 +79,12 @@ async def init_db(settings: Settings) -> AsyncConnectionPool:
                 f"({settings.embed_dim} dims). Change EMBED_MODEL/EMBED_DIM back, or reset the "
                 f"database (python -m app.rag.ingest --reset) and ingest again."
             )
+
+        if meta.get("schema_version") != SCHEMA_VERSION:
+            logger.info("upgrading database schema to version %s", SCHEMA_VERSION)
+            await conn.execute(MIGRATE_TO_2)
+            await conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', %s) "
+                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (SCHEMA_VERSION,))
 
     async def configure(conn: psycopg.AsyncConnection) -> None:
         await register_vector_async(conn)

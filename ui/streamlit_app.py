@@ -1,8 +1,9 @@
-"""DocuMind web UI: ask questions about your documents and see clickable sources.
+"""DocuMind web UI: ask questions about your documents, get answers with clickable sources.
 
 Run:  streamlit run ui/streamlit_app.py   (expects the API at API_URL, default http://localhost:8000)
 """
 
+import html
 import json
 import os
 import re
@@ -10,11 +11,125 @@ import re
 import httpx
 import streamlit as st
 
-API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+# API_HOST is what Render provides (a bare host name); API_URL is used everywhere else.
+API_URL = (os.getenv("API_URL") or (f"https://{os.environ['API_HOST']}" if os.getenv("API_HOST")
+                                    else "http://localhost:8000")).rstrip("/")
 API_KEY = os.getenv("DOCUMIND_API_KEY")
 HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 
-st.set_page_config(page_title="DocuMind", page_icon="📄", layout="wide")
+st.set_page_config(page_title="DocuMind", page_icon="📘", layout="centered", initial_sidebar_state="collapsed")
+
+# Pass the visitor's IP to the API, so its rate limits apply per visitor rather than to
+# this UI server as a whole.
+_visitor_ip = getattr(st.context, "ip_address", None)
+if isinstance(_visitor_ip, str) and _visitor_ip:
+    HEADERS = {**HEADERS, "X-Forwarded-For": _visitor_ip}
+
+DOC_SUGGESTIONS = [
+    "Summarize this document",
+    "What are the key points?",
+    "What dates, deadlines or numbers does it mention?",
+    "What's unclear or missing in it?",
+]
+
+USCIS_SUGGESTIONS = [
+    "When can I apply for post-completion OPT?",
+    "How many days of unemployment are allowed on OPT?",
+    "Who qualifies for the 24-month STEM OPT extension?",
+    "When can an employer file an H-1B cap petition?",
+]
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+html, body, [data-testid="stAppViewContainer"], [data-testid="stMarkdownContainer"] p, [data-testid="stMarkdownContainer"] li,
+button, input, textarea, label { font-family: 'Inter', system-ui, sans-serif !important; }
+header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stSidebarCollapsedControl"], footer, #MainMenu { display: none !important; }
+[data-testid="stAppViewContainer"] { background: #F8FAFC; }
+.block-container { max-width: 820px; padding-top: 1.25rem; padding-bottom: 8rem; }
+
+/* top bar */
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand .logo { width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(135deg, #0F766E, #14B8A6);
+  color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center; font-size: 17px; }
+.brand .name { font-weight: 700; font-size: 17px; color: #0F172A; line-height: 1.1; }
+.brand .tag { font-size: 12px; color: #64748B; }
+.st-key-topbar [data-testid="stButton"] button, .st-key-topbar [data-testid="stPopover"] button {
+  border-radius: 999px; border: 1px solid #E2E8F0; background: #fff; color: #334155; font-size: 13px; padding: 4px 12px; min-height: 34px; }
+
+/* empty state */
+.hero { text-align: center; margin: 9vh 0 22px; }
+.hero h1 { font-size: 30px; font-weight: 700; color: #0F172A; letter-spacing: -0.02em; margin: 0 0 8px; padding: 0; }
+.hero p { color: #64748B; font-size: 15px; margin: 0 0 14px; }
+.pill { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: #0F766E; background: #F0FDFA;
+  border: 1px solid #CCFBF1; padding: 4px 11px; border-radius: 999px; }
+.pill .dot { width: 6px; height: 6px; border-radius: 50%; background: #14B8A6; }
+.st-key-suggest [data-testid="stButton"] button { width: 100%; text-align: left; justify-content: flex-start; background: #fff;
+  border: 1px solid #E2E8F0; border-radius: 14px; padding: 14px 16px; min-height: 78px; color: #0F172A; font-size: 14px;
+  box-shadow: 0 1px 2px rgba(15,23,42,.04); }
+.st-key-suggest [data-testid="stButton"] button:hover { border-color: #14B8A6; color: #0F766E; background: #F0FDFA; }
+.st-key-suggest [data-testid="stButton"] button > div, .st-key-suggest [data-testid="stButton"] [data-testid="stMarkdownContainer"] {
+  justify-content: flex-start; text-align: left; width: 100%; }
+.st-key-suggest [data-testid="stButton"] button p { text-align: left; font-weight: 500; white-space: normal;
+  overflow: visible; text-overflow: clip; line-height: 1.4; }
+
+/* conversation */
+.q { margin: 22px 0 10px auto; width: fit-content; max-width: 80%; background: #0F766E; color: #fff; padding: 10px 15px;
+  border-radius: 18px 18px 4px 18px; font-size: 15px; line-height: 1.5; }
+[class*="st-key-answer"] { background: #fff; border: 1px solid #E2E8F0; border-radius: 16px; padding: 16px 18px 12px;
+  box-shadow: 0 1px 3px rgba(15,23,42,.05); }
+[class*="st-key-answer"] p, [class*="st-key-answer"] li { font-size: 15px; line-height: 1.65; color: #1E293B; }
+a.cite { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
+  margin: 0 1px; font-size: 11px; font-weight: 600; color: #115E59 !important; background: #CCFBF1; border-radius: 9px;
+  text-decoration: none !important; vertical-align: 2px; }
+a.cite:hover { background: #99F6E4; }
+.notfound { border: 1px solid #FDE68A; background: #FFFBEB; border-radius: 12px; padding: 12px 14px; color: #92400E; font-size: 14px; }
+.notfound b { display: block; margin-bottom: 2px; }
+.meta { font-size: 12px; color: #94A3B8; margin: 4px 0 2px; }
+.srclabel { font-size: 12px; font-weight: 600; color: #64748B; text-transform: uppercase; letter-spacing: .05em; margin: 12px 0 6px; }
+
+/* source cards */
+details.src { border: 1px solid #E2E8F0; border-radius: 12px; background: #fff; margin: 6px 0; scroll-margin-top: 80px; }
+details.src[open] { border-color: #99F6E4; box-shadow: 0 0 0 3px #F0FDFA; }
+details.src summary { list-style: none; cursor: pointer; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; }
+details.src summary::-webkit-details-marker { display: none; }
+details.src .num { flex: none; width: 22px; height: 22px; border-radius: 7px; background: #F0FDFA; color: #0F766E;
+  font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 1px; }
+details.src .where b { display: block; font-size: 14px; font-weight: 600; color: #0F172A; line-height: 1.35; }
+details.src .where small { display: block; font-size: 12px; color: #64748B; margin-top: 2px; }
+details.src .chev { margin-left: auto; color: #94A3B8; font-size: 12px; transition: transform .15s; margin-top: 3px; }
+details.src[open] .chev { transform: rotate(180deg); }
+details.src .body { padding: 0 16px 14px 44px; font-size: 14px; line-height: 1.65; color: #334155;
+  max-height: 340px; overflow-y: auto; }
+details.src .body .ctx { color: #94A3B8; }
+details.src .path { font-size: 12px; color: #94A3B8; margin-bottom: 6px; }
+details.src mark { background: #FEF3C7; color: inherit; padding: 1px 2px; border-radius: 3px; }
+details.more > summary { font-size: 13px; color: #64748B; cursor: pointer; margin: 8px 0 2px; list-style: none; }
+details.more > summary::-webkit-details-marker { display: none; }
+
+/* "asking about" chip */
+.scope { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #0F766E; background: #F0FDFA;
+  border: 1px solid #99F6E4; padding: 6px 12px; border-radius: 999px; }
+.scope b { color: #134E4A; font-weight: 600; }
+.st-key-scopebar { margin: 4px 0 6px; }
+.st-key-scopebar [data-testid="stButton"] button { border-radius: 999px; font-size: 12px; min-height: 30px; padding: 2px 10px;
+  border: 1px solid #E2E8F0; background: #fff; color: #475569; }
+.cutoff { font-size: 13px; color: #B45309; margin-top: 6px; }
+
+/* input + footer */
+[data-testid="stChatInput"] { border-radius: 16px; }
+[data-testid="stBottomBlockContainer"] { background: linear-gradient(to top, #F8FAFC 75%, rgba(248,250,252,0)); }
+.disclaimer { font-size: 12px; color: #94A3B8; text-align: center; margin-top: 28px; }
+.typing { display: inline-flex; gap: 8px; align-items: center; color: #64748B; font-size: 14px; }
+.typing i { width: 6px; height: 6px; border-radius: 50%; background: #14B8A6; display: inline-block; animation: blink 1.2s infinite both; }
+.typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .2; } 40% { opacity: 1; } }
+</style>
+"""
+
+# ---------------------------------------------------------------------------
+# Talking to the API
+# ---------------------------------------------------------------------------
 
 
 def api(method: str, path: str, **kw) -> httpx.Response:
@@ -30,43 +145,32 @@ def error_text(r: httpx.Response) -> str:
         return r.text[:300]
 
 
-@st.cache_data(ttl=30)
-def load_providers() -> list[dict]:
-    return api("GET", "/providers").json()
+@st.cache_data(ttl=30, show_spinner=False)
+def load_status() -> dict:
+    health = api("GET", "/health").json()
+    docs = api("GET", "/documents").json()
+    providers = api("GET", "/providers").json()
+    return {"health": health, "docs": docs, "providers": providers}
 
 
-def link_citations(answer: str, n_sources: int, key: str) -> str:
-    """Turn [2] into a link that jumps to source 2 below the answer."""
-    def repl(m: re.Match) -> str:
-        nums = [int(x) for x in re.split(r"\s*[,;]\s*", m.group(1))]
-        return "".join(f"[[{n}]](#src-{key}-{n})" if 1 <= n <= n_sources else f"[{n}]" for n in nums)
-    return re.sub(r"\[(\d+(?:\s*[,;]\s*\d+)*)\]", repl, answer)
-
-
-def show_sources(sources: list[dict], cited_numbers: set[int], key: str) -> None:
-    st.markdown("**Sources**")
-    for s in sources:
-        n = s["number"]
-        st.markdown(f"<a id='src-{key}-{n}'></a>", unsafe_allow_html=True)
-        page = f", page {s['page']}" if s.get("page") else ""
-        flag = "" if n in cited_numbers else " · not cited"
-        with st.expander(f"[{n}] {s['title']} ({s['source']}{page}){flag}", expanded=n in cited_numbers):
-            st.write(s["text"])
-            st.caption(" · ".join(f"{k} {v:.3f}" for k, v in s.get("scores", {}).items()))
-
+# ---------------------------------------------------------------------------
+# Formatting answers and sources
+# ---------------------------------------------------------------------------
 
 _MARKER = re.compile(r"\s*\[\d+(?:\s*[,;]\s*\d+)*\]")
+_MARKER_GROUP = re.compile(r"\[(\d+(?:\s*[,;]\s*\d+)*)\]")
 _PENDING = re.compile(r"\s*(\[[\d,;\s]*)?$")  # text that might be the start of a [n] marker
+_STOP = {"that", "this", "with", "from", "have", "will", "your", "they", "their", "which", "there", "would",
+         "about", "after", "before", "under", "must", "may", "also", "been", "were", "than", "then", "into"}
 
 
 def strip_citations(answer: str) -> str:
-    """Remove [1], [2][3], [1, 4] markers for when sources are hidden."""
     return _MARKER.sub("", answer)
 
 
 def hide_markers(chunks):
-    """Stream text without [n] markers. A marker can arrive split across chunks ("[" then "2]"),
-    so anything that might be the start of one is held back until it's complete."""
+    """Stream text without [n] markers; they become chips once the answer is complete. A marker
+    can arrive split across chunks ("[" then "2]"), so a possible start is held back."""
     buf = ""
     for chunk in chunks:
         buf += chunk
@@ -78,134 +182,268 @@ def hide_markers(chunks):
         yield strip_citations(buf)
 
 
-def sources_visible() -> bool:
-    return st.session_state.get("show_sources", True)
+def with_chips(answer: str, n_sources: int, key: str) -> str:
+    """[2] -> a small numbered chip that jumps to source 2. Raw HTML from the model is escaped."""
+    safe = answer.replace("<", "&lt;")
+
+    def repl(m: re.Match) -> str:
+        nums = [int(x) for x in re.split(r"\s*[,;]\s*", m.group(1))]
+        return "".join(f'<a class="cite" href="#src-{key}-{n}" title="Source {n}">{n}</a>'
+                       if 1 <= n <= n_sources else "" for n in nums)
+    return _MARKER_GROUP.sub(repl, safe)
+
+
+def highlight(text: str, answer: str) -> str:
+    """Escape the passage and highlight the sentence(s) the answer drew on most."""
+    words = {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", answer)} - _STOP
+    numbers = set(re.findall(r"\b\d+\b", answer))
+    parts = re.split(r"(?<=[.;])\s+", text)
+
+    def score(s: str) -> int:
+        low = s.lower()
+        return (sum(1 for w in words if w in low)
+                + 2 * sum(1 for n in numbers if re.search(rf"\b{n}\b", s)))
+
+    scores = [score(p) for p in parts]
+    best = max(scores, default=0)
+    marked = sorted(range(len(parts)), key=lambda i: -scores[i])[:2] if best >= 4 else []
+    out = []
+    for i, p in enumerate(parts):
+        esc = html.escape(p).replace("\n\n", "<br><br>")
+        out.append(f"<mark>{esc}</mark>" if i in marked and scores[i] >= max(4, best * 0.6) else esc)
+    return " ".join(out)
+
+
+def short_title(title: str) -> str:
+    return re.sub(r"\s*[|_]\s*USCIS$", "", title).strip()
+
+
+def source_card(s: dict, key: str, answer: str) -> str:
+    parts = [p for p in (s.get("section") or "").split(" › ") if p]
+    heading = parts[-1] if parts else short_title(s["title"])
+    context = [parts[-2]] if len(parts) > 1 else []
+    if s.get("page"):
+        context.append(f"page {s['page']}")
+    if short_title(s["title"]) not in context:
+        context.append(short_title(s["title"]))
+    before = f'<span class="ctx">…{html.escape(s["context_before"])} </span>' if s.get("context_before") else ""
+    after = f'<span class="ctx"> {html.escape(s["context_after"])}…</span>' if s.get("context_after") else ""
+    path = f'<div class="path">{html.escape(" › ".join(parts))}</div>' if parts else ""
+    return (f'<details class="src" id="src-{key}-{s["number"]}"><summary><span class="num">{s["number"]}</span>'
+            f'<span class="where"><b>{html.escape(heading)}</b><small>{html.escape(" · ".join(context))}</small></span>'
+            f'<span class="chev">▼</span></summary><div class="body">{path}{before}{highlight(s["text"], answer)}{after}'
+            f'</div></details>')
 
 
 def show_answer(entry: dict, key: str) -> None:
-    if sources_visible():
-        st.markdown(link_citations(entry["answer"], len(entry["sources"]), key))
-    else:
-        st.markdown(strip_citations(entry["answer"]))
-    meta = dict(entry.get("meta", {}))
-    if not sources_visible():
-        meta.pop("warning", None)  # about cited sources, which are hidden
-    if meta:
-        st.caption(" · ".join(f"{k}: {v}" for k, v in meta.items()))
-    if entry["sources"] and sources_visible():
-        show_sources(entry["sources"], {c["number"] for c in entry["citations"]}, key)
+    with st.container(key=f"answer-{key}"):
+        if entry.get("idk"):
+            st.html('<div class="notfound"><b>Not found in the documents</b>The documents don\'t cover this. '
+                    'Try different wording (official terms often help), or ask a narrower question.</div>')
+        else:
+            st.markdown(with_chips(entry["answer"], len(entry["sources"]), key), unsafe_allow_html=True)
+        if entry.get("truncated"):
+            st.html('<div class="cutoff">This answer was cut short. Ask a narrower question to get the rest.</div>')
+        if st.session_state.get("show_details", False) and entry.get("meta"):
+            st.html(f'<div class="meta">{html.escape(" · ".join(entry["meta"]))}</div>')
+        cited = {c["number"] for c in entry.get("citations", [])}
+        shown = [s for s in entry["sources"] if s["number"] in cited]
+        rest = [s for s in entry["sources"] if s["number"] not in cited]
+        if shown and st.session_state.get("show_sources", True):
+            cards = "".join(source_card(s, key, entry["answer"]) for s in shown)
+            more = ""
+            if rest:
+                more = (f'<details class="more"><summary>+ {len(rest)} more passage{"s" if len(rest) > 1 else ""} '
+                        f'read</summary>{"".join(source_card(s, key, entry["answer"]) for s in rest)}</details>')
+            st.html(f'<div class="srclabel">Sources</div>{cards}{more}')
 
 
 # ---------------------------------------------------------------------------
-# Sidebar: settings and documents
+# Page
 # ---------------------------------------------------------------------------
 
-with st.sidebar:
-    st.title("📄 DocuMind")
-    try:
-        health = api("GET", "/health").json()
-        st.success(f"API connected · {health['chunks']} chunks indexed")
-    except Exception as e:  # API down: say so plainly and stop
-        st.error(f"Can't reach the API at {API_URL}.\n\n{e}")
-        st.stop()
+st.html(CSS)
+for k, v in {"history": [], "show_sources": True, "show_details": False, "scope": []}.items():
+    st.session_state.setdefault(k, v)
 
-    providers = load_providers()
-    names = [p["name"] for p in providers]
-    labels = {p["name"]: f"{p['name']}{'' if p['configured'] else ' (not configured)'}" for p in providers}
-    configured = [p["name"] for p in providers if p["configured"]]
-    provider = st.selectbox("Model provider", names, format_func=labels.get,
-                            index=names.index(configured[0]) if configured else 0)
-    default_model = next(p["default_model"] for p in providers if p["name"] == provider)
-    model = st.text_input("Model", placeholder=default_model) or None
-    with st.expander("Retrieval settings"):
-        mode = st.radio("Search", ["hybrid", "vector", "keyword"], horizontal=True)
-        rerank = st.toggle("Rerank results", value=True)
-        top_k = st.slider("Sources given to the model", 1, 10, 5)
-    st.toggle("Show sources", value=True, key="show_sources",
-              help="Show the source passages and [1]-style citation markers under each answer")
+try:
+    status = load_status()
+except Exception as e:  # API down: say so plainly and stop
+    st.html('<div class="hero"><h1>DocuMind is starting up</h1><p>The answer service isn\'t reachable yet. '
+            'If you just started it, wait a few seconds and refresh.</p></div>')
+    st.caption(f"{API_URL} · {e}")
+    st.stop()
 
-    st.divider()
-    st.subheader("Documents")
-    uploads = st.file_uploader("Add documents", type=["pdf", "md", "txt", "html", "htm"], accept_multiple_files=True)
-    if uploads and st.button("Upload and index", type="primary"):
-        with st.spinner("Chunking and embedding…"):
-            r = api("POST", "/documents", files=[("files", (f.name, f.getvalue())) for f in uploads])
-        if r.status_code == 200:
-            for res in r.json():
-                if res["status"] == "failed":
-                    st.warning(f"{res['file']}: {res['error']}")
+health, docs, providers = status["health"], status["docs"], status["providers"]
+configured = [p for p in providers if p["configured"]]
+doc_by_id = {d["id"]: d for d in docs}
+st.session_state.scope = [i for i in st.session_state.scope if i in doc_by_id]  # forget deleted documents
+scoped = [doc_by_id[i] for i in st.session_state.scope]
+scope_name = (short_title(scoped[0]["title"]) if len(scoped) == 1 else f"{len(scoped)} documents") if scoped else ""
+is_uscis = any("uscis" in (d["title"] + d["source"]).lower() for d in docs)
+corpus = scope_name or ("the USCIS Policy Manual" if is_uscis and len(docs) == 1 else ("your documents" if docs else ""))
+
+# Top bar: brand on the left, actions on the right
+with st.container(key="topbar"):
+    left, right = st.columns([1, 1.25], vertical_alignment="center")
+    left.html('<div class="brand"><div class="logo">D</div><div><div class="name">DocuMind</div>'
+              '<div class="tag">Answers with sources</div></div></div>')
+    actions = right.container(horizontal=True, horizontal_alignment="right", gap="small")
+    if actions.button("New chat", icon=":material/add:", width="content"):
+        st.session_state.history = []
+        st.rerun()
+    with actions.popover("Settings", icon=":material/tune:", width="content"):
+        names = [p["name"] for p in configured] or ["(none)"]
+        labels = {"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama (local, free)", "(none)": "No model set up"}
+        st.selectbox("Model", names, key="provider", format_func=lambda n: labels.get(n, n),
+                     index=names.index("anthropic") if "anthropic" in names else 0)
+        default_model = next((p["default_model"] for p in providers if p["name"] == st.session_state.provider), "")
+        st.text_input("Model name", key="model", placeholder=default_model, help="Leave empty for the default")
+        st.segmented_control("Search", ["hybrid", "vector", "keyword"], key="mode", default="hybrid",
+                             help="Hybrid combines meaning-based and keyword search")
+        st.toggle("Rerank results", key="rerank", value=True)
+        st.slider("Passages given to the model", 1, 10, 5, key="top_k")
+        st.toggle("Show sources", key="show_sources")
+        st.toggle("Show cost and speed", key="show_details")
+    with actions.popover("Library", icon=":material/library_books:", width="content"):
+        st.markdown(f"**{len(docs)} document{'s' if len(docs) != 1 else ''}** · {health['chunks']:,} passages")
+        if docs:
+            options = [0] + [d["id"] for d in docs]
+            current = st.session_state.scope[0] if len(st.session_state.scope) == 1 else 0
+            choice = st.selectbox("Ask about", options, index=options.index(current),
+                                  format_func=lambda i: "All documents" if i == 0 else short_title(doc_by_id[i]["title"]))
+            if choice != current:
+                st.session_state.scope = [] if choice == 0 else [choice]
+                st.session_state.history = []
+                st.rerun()
+            if current and health.get("uploads_enabled", True):
+                if st.button("Remove from library", icon=":material/delete:", use_container_width=True):
+                    api("DELETE", f"/documents/{current}")
+                    st.session_state.scope, st.session_state.history = [], []
+                    load_status.clear()
+                    st.rerun()
+        if health.get("uploads_enabled", True):
+            uploads = st.file_uploader("Add documents", type=["pdf", "md", "txt", "html", "htm"],
+                                       accept_multiple_files=True, label_visibility="collapsed")
+            if uploads and st.button("Add to library", type="primary", use_container_width=True):
+                with st.spinner("Reading and indexing…"):
+                    r = api("POST", "/documents", files=[("files", (f.name, f.getvalue())) for f in uploads])
+                if r.status_code == 200:
+                    added = []
+                    for res in r.json():
+                        if res["status"] == "failed":
+                            st.warning(f"{res['file']}: {res['error']}")
+                        else:
+                            added.append(res["document_id"])
+                            st.toast(f"{res['file']}: {res['status']} ({res['chunks']} passages)")
+                    load_status.clear()
+                    if added:  # questions now go to what was just uploaded
+                        st.session_state.scope = added
+                        st.session_state.history = []
+                        st.rerun()
                 else:
-                    st.toast(f"{res['file']}: {res['status']} ({res['chunks']} chunks)")
+                    st.error(error_text(r))
         else:
-            st.error(error_text(r))
+            st.caption("Adding documents is turned off on this site.")
 
+# "Asking about" chip, with a way back to searching everything
+if scoped:
+    with st.container(key="scopebar", horizontal=True, vertical_alignment="center", gap="small"):
+        st.html(f'<span class="scope">Asking about <b>{html.escape(scope_name)}</b></span>')
+        if st.button("Search all documents", icon=":material/close:"):
+            st.session_state.scope = []
+            st.rerun()
 
-# ---------------------------------------------------------------------------
-# Main: ask questions
-# ---------------------------------------------------------------------------
+# The chat box is pinned to the bottom wherever it's created; read it first so a new question
+# hides the welcome screen right away.
+typed = st.chat_input(f"Ask about {corpus}…" if corpus else "Ask a question…", disabled=not configured)
+question = typed or st.session_state.pop("pending", None)
 
-st.header("Ask your documents")
-if "history" not in st.session_state:
-    st.session_state.history = []
+# Empty state
+if not st.session_state.history and not question:
+    title = (f"Ask about {scope_name}" if scoped else
+             "Ask the USCIS Policy Manual" if corpus == "the USCIS Policy Manual" else "Ask your documents")
+    if scoped:
+        n = sum(d["chunks"] for d in scoped)
+        pill = f'<span class="pill"><span class="dot"></span>{n:,} passage{"s" if n != 1 else ""} · ready</span>'
+    else:
+        pill = (f'<span class="pill"><span class="dot"></span>{health["chunks"]:,} passages from '
+                f'{len(docs)} document{"s" if len(docs) != 1 else ""}</span>') if docs else ""
+    st.html(f'<div class="hero"><h1>{title}</h1><p>Clear answers that show the exact section and page they come '
+            f'from.</p>{pill}</div>')
+    if not docs:
+        st.info("No documents yet. Open **Library** to add some.")
+    elif not configured:
+        st.warning("No answer model is set up. Add an API key to `.env`, or enable Ollama.")
+    elif scoped or is_uscis:
+        with st.container(key="suggest"):
+            cols = st.columns(2)
+            for i, q in enumerate(DOC_SUGGESTIONS if scoped else USCIS_SUGGESTIONS):
+                if cols[i % 2].button(q, key=f"sugg-{i}", use_container_width=True):
+                    st.session_state.pending = q
+                    st.rerun()
 
+# Conversation so far
 for i, entry in enumerate(st.session_state.history):
-    with st.chat_message("user"):
-        st.write(entry["question"])
-    with st.chat_message("assistant"):
-        show_answer(entry, key=str(i))
+    st.html(f'<div class="q">{html.escape(entry["question"])}</div>')
+    show_answer(entry, key=str(i))
 
-question = st.chat_input("Ask a question about your documents")
 if question:
-    with st.chat_message("user"):
-        st.write(question)
-    with st.chat_message("assistant"):
-        state: dict = {"sources": [], "citations": [], "done": {}, "error": None}
-        body = {"question": question, "provider": provider, "model": model, "mode": mode,
-                "rerank": rerank, "top_k": top_k, "stream": True}
+    st.html(f'<div class="q">{html.escape(question)}</div>')
+    state: dict = {"sources": [], "done": {}, "error": None}
+    body = {"question": question, "provider": st.session_state.get("provider"), "model": st.session_state.get("model") or None,
+            "mode": st.session_state.get("mode") or "hybrid", "rerank": st.session_state.get("rerank", True),
+            "top_k": st.session_state.get("top_k", 5), "stream": True,
+            "document_ids": st.session_state.scope or None}
+    status_box = st.empty()
+    status_box.html('<div class="typing"><i></i><i></i><i></i>&nbsp;Searching the documents</div>')
+    raw: list[str] = []
 
-        def deltas():
-            with httpx.stream("POST", f"{API_URL}/ask", json=body, headers=HEADERS, timeout=300) as r:
-                if r.status_code != 200:
-                    r.read()
-                    state["error"] = error_text(r)
-                    return
-                for line in r.iter_lines():
-                    if not line.startswith("data: ") or line == "data: [DONE]":
-                        continue
-                    event = json.loads(line[6:])
-                    if event["type"] == "sources":
-                        state["sources"] = event["sources"]
-                    elif event["type"] == "delta":
-                        yield event["delta"]
-                    elif event["type"] == "done":
-                        state["done"] = event
-                    elif event["type"] == "error":
-                        state["error"] = event["error"]["message"]
+    def deltas():
+        with httpx.stream("POST", f"{API_URL}/ask", json=body, headers=HEADERS, timeout=300) as r:
+            if r.status_code != 200:
+                r.read()
+                state["error"] = error_text(r)
+                return
+            for line in r.iter_lines():
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                event = json.loads(line[6:])
+                if event["type"] == "sources":
+                    state["sources"] = event["sources"]
+                    n = len(event["sources"])
+                    status_box.html(f'<div class="typing"><i></i><i></i><i></i>&nbsp;Read {n} passage'
+                                    f'{"s" if n != 1 else ""} · writing the answer</div>')
+                elif event["type"] == "delta":
+                    if not raw:
+                        status_box.empty()
+                    raw.append(event["delta"])
+                    yield event["delta"]
+                elif event["type"] == "done":
+                    state["done"] = event
+                elif event["type"] == "error":
+                    state["error"] = event["error"]["message"]
 
-        raw: list[str] = []
+    live = st.empty()
+    with live.container(key="answer-live"):
+        st.write_stream(hide_markers(deltas()))
+    status_box.empty()
+    live.empty()
+    if state["error"]:
+        st.error(state["error"])
+    else:
+        done = state["done"]
+        usage, latency = done.get("usage", {}), done.get("latency", {})
+        cost = usage.get("cost_usd")
+        meta = [{"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama"}.get(body["provider"], str(body["provider"])),
+                f"{latency.get('total_ms', 0) / 1000:.1f} s",
+                "free" if cost == 0 else (f"${cost:.4f}" if cost is not None else "cost unknown"),
+                f"{(usage.get('input_tokens') or 0) + (usage.get('output_tokens') or 0):,} tokens"]
+        entry = {"question": question, "answer": "".join(raw), "sources": state["sources"],
+                 "citations": done.get("citations", []), "idk": done.get("idk", False),
+                 "truncated": done.get("truncated", False), "meta": meta}
+        st.session_state.history.append(entry)
+        show_answer(entry, key=str(len(st.session_state.history) - 1))
 
-        def recorded():
-            for d in deltas():
-                raw.append(d)
-                yield d
-
-        placeholder = st.empty()
-        with placeholder.container():
-            st.write_stream(recorded() if sources_visible() else hide_markers(recorded()))
-        answer = "".join(raw)
-        if state["error"]:
-            st.error(state["error"])
-        else:
-            done = state["done"]
-            usage = done.get("usage", {})
-            entry = {
-                "question": question, "answer": answer, "sources": state["sources"],
-                "citations": done.get("citations", []),
-                "meta": {"provider": provider, "latency": f"{done.get('latency', {}).get('total_ms', '?')} ms",
-                         "tokens": f"{usage.get('input_tokens') or 0} in / {usage.get('output_tokens') or 0} out"},
-            }
-            if done.get("invalid_citations"):
-                entry["meta"]["warning"] = f"cited missing sources {done['invalid_citations']}"
-            st.session_state.history.append(entry)
-            placeholder.empty()  # re-draw with clickable citations
-            show_answer(entry, key=str(len(st.session_state.history) - 1))
+st.html('<div class="disclaimer">DocuMind can make mistakes and isn\'t legal advice. '
+        'Check the cited source, or a qualified professional, before acting on an answer.</div>')

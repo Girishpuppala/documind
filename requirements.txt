@@ -12,3 +12,4 @@ pypdf==6.17.0
 beautifulsoup4==4.15.0
 FlashRank==0.2.10
 streamlit==1.68.0
+tzdata==2026.6

@@ -3,11 +3,17 @@
 Ask questions about a set of documents and get answers with citations, plus an eval report that measures how accurate the answers are.
 
 - **One API for three model providers:** Claude, OpenAI or Ollama (free, runs on your PC)
-- **Hybrid search:** vector (meaning) search plus Postgres full-text (keyword) search, merged with Reciprocal Rank Fusion
+- **Hybrid search:** vector (meaning) search plus BM25-style keyword search in Postgres, merged with Reciprocal Rank Fusion
+- **Understands how people ask:** shorthand like "h1b", "f1" or "i765" becomes "H-1B", "F-1" and "Form I-765", and a small model rewrites casual questions into the documents' own terms before searching
 - **Reranking:** the top 20 results are re-scored down to 5 with a local cross-encoder (FlashRank) or Cohere Rerank
-- **Citations:** every answer cites numbered sources `[1]`, which link back to the exact passage
+- **Ask about one document:** upload a file and DocuMind switches to asking about just that file (an "Asking about" chip shows it; clear it to search everything). Small documents are read whole, so "what does it say?" or "summarize it" gets a complete answer; broad questions about big documents get passages spread across the whole document
+- **Citations:** every answer cites numbered sources `[1]`, which link back to the exact passage and its section (e.g. *Volume 2 › Part F › Chapter 5 › C. F-1 Student Optional Practical Training*)
+- **Section-aware:** passages never mix two sections, search knows each passage's heading path, and the model also sees the text just before and after each source
 - **Evals:** 40 questions measure retrieval hit rate@5, answer correctness (LLM-as-judge) and "I don't know" accuracy
-- **Streamlit UI**, Postgres + pgvector, and Docker
+- **Tool calling:** `/chat` can use a calculator and today's date, with a hand-written tool loop for all three providers
+- **Cost and rate limits:** every answer reports tokens, cost in dollars and latency, and public deployments are protected by per-visitor and daily limits
+- **Clean chat UI** (Streamlit): starter questions, numbered citation chips, source cards that open to the passage with the key sentence highlighted, and settings tucked into menus
+- Postgres + pgvector, Docker, and a one-click Render deploy
 
 > *Demo video and live link: add yours here.*
 
@@ -15,8 +21,9 @@ Ask questions about a set of documents and get answers with citations, plus an e
 
 ```mermaid
 flowchart LR
-    Q[Question] --> V[Vector search<br/>pgvector]
-    Q --> K[Keyword search<br/>Postgres full-text]
+    Q[Question] --> W[Fix shorthand<br/>+ rewrite query]
+    W --> V[Vector search<br/>pgvector]
+    W --> K[BM25-style keyword search<br/>Postgres full-text]
     V --> F[Reciprocal Rank Fusion<br/>top 20]
     K --> F
     F --> R[Rerank<br/>top 20 → 5]
@@ -24,7 +31,7 @@ flowchart LR
     L --> A[Answer with citations 1, 2…]
 ```
 
-Ingest goes the other way: **load** (PDF, HTML, Markdown, text) → **clean** → **chunk** (~600 tokens, 12% overlap) → **embed** → **store** in Postgres.
+Ingest goes the other way: **load** (PDF, HTML, Markdown, text) → **clean** (drop repeated page headers and footers, menu text and footnote markers) → **find sections** (Volume › Part › Chapter › section headings) → **chunk** within each section (~600 tokens, 12% overlap) → **embed** the passage with its heading path → **store** in Postgres.
 
 ## Quick start (Windows, Docker Desktop)
 
@@ -72,6 +79,8 @@ The sample set in `data/sample/` describes a made-up company, "Northwind Cloud",
 
 Supported: `.pdf`, `.html`, `.htm`, `.md`, `.txt`. Re-ingesting a file with the same name replaces it, and unchanged files are skipped. To start over: `python -m app.rag.ingest --reset data/my-docs`.
 
+When DocuMind's cleaning or chunking improves, files are processed again automatically on the next ingest, even without `--reset`. Don't load both the full Policy Manual and separate chapter PDFs from it: every passage would appear twice in search results.
+
 Then write your own `evals/eval_set.jsonl` for those documents (see below).
 
 ## Using Claude or OpenAI
@@ -90,11 +99,13 @@ Pick the provider in the UI sidebar, or pass `"provider"` in API requests. These
 | Method | Path | What it does |
 |---|---|---|
 | POST | `/ask` | Answer from your documents with citations (`"stream": true` for SSE) |
-| POST | `/chat` | Plain chat with any provider (`"stream": true` for SSE) |
+| POST | `/chat` | Plain chat with any provider (`"stream": true` for SSE, `"use_tools": true` for tools) |
 | POST | `/search` | Show what retrieval finds, with scores, without calling an LLM |
 | GET / POST | `/documents` | List, or upload files (multipart field `files`) |
 | DELETE | `/documents/{id}` | Remove a document and its chunks |
 | GET | `/providers`, `/health` | Configured providers; status and chunk count |
+
+`POST /ask` and `POST /search` take an optional `"document_ids": [3]` to answer from specific documents only (ids come from `GET /documents`).
 
 `POST /ask` body:
 
@@ -102,7 +113,38 @@ Pick the provider in the UI sidebar, or pass `"provider"` in API requests. These
 {"question": "How often are backups taken?", "provider": "ollama", "rerank": true, "mode": "hybrid", "top_k": 5}
 ```
 
-The response includes `answer`, `citations` (the sources it actually cited), `sources` (everything it was given), `idk` (true when it said the documents don't cover it), `invalid_citations`, `usage` (tokens) and `latency` (retrieval/generation/total ms).
+The response includes `answer`, `citations` (the sources it actually cited), `sources` (everything it was given), `idk` (true when it said the documents don't cover it), `invalid_citations`, `usage` (tokens and `cost_usd`) and `latency` (retrieval/generation/total ms).
+
+## Tool calling
+
+`POST /chat` with `"use_tools": true` lets the model use two tools:
+
+- **calculator**: exact arithmetic (`+ - * / // % **`, `sqrt`, `round`, `abs`, `min`, `max`). It parses the expression safely and never uses `eval()`.
+- **get_current_date**: today's date, weekday and time in any time zone.
+
+```json
+{"provider": "anthropic", "use_tools": true,
+ "messages": [{"role": "user", "content": "How many days are left until December 31?"}]}
+```
+
+The response lists every tool the model called in `tool_calls`, with its arguments and result. The tool loop is written by hand in `app/tools.py` (no SDK helper): send the tools → the model asks for one → run it → send the result back → repeat (at most 5 steps). Claude, OpenAI and Ollama each format tool calls differently, so there's a small adapter per provider. If a tool fails (like dividing by zero), the error goes back to the model so it can recover. Tools don't work with streaming.
+
+## Cost and rate limits
+
+Every `/chat` and `/ask` response includes `usage.cost_usd`, worked out from token counts and the prices in `app/config.py`, which were checked against the official pricing pages in December 2026. Ollama is always free. The UI shows cost, tokens and latency under each answer, the API logs them, and the evals report average cost per question.
+
+With Claude Sonnet 5.5, a typical `/ask` (5 sources of about 600 tokens each, plus a short answer) costs roughly a cent. If prices change, set `MODEL_PRICES` in `.env`.
+
+Rate limits are off by default for local use, and on in the Render setup:
+
+| Setting | Render value | What it limits |
+|---|---|---|
+| `RATE_LIMIT_PER_MINUTE` | 5 | Questions per visitor per minute |
+| `RATE_LIMIT_PER_DAY` | 30 | Questions per visitor per day |
+| `RATE_LIMIT_GLOBAL_PER_DAY` | 300 | All visitors together: a hard cap on daily spend |
+| `UPLOADS_ENABLED` | false | Strangers can't add or delete documents |
+
+Over a limit, the API answers `429` with a `Retry-After` header. The UI passes each visitor's IP to the API, so limits apply per person, not to the UI server as a whole.
 
 ## Evals
 
@@ -142,18 +184,60 @@ Everything is set in `.env`; see `.env.example` for the full list. The most impo
 | `RERANK_PROVIDER` | `flashrank` | `flashrank`, `cohere` or `none` |
 | `CHUNK_TOKENS` / `CHUNK_OVERLAP` | `600` / `0.12` | Chunk size and overlap |
 | `TOP_K` | `5` | Sources given to the model |
+| `NEIGHBOR_CHARS` | `600` | Context added before/after each source (`0` = off) |
+| `QUERY_REWRITE` | `true` | Rewrite questions into the documents' terms before searching |
+| `WHOLE_DOC_CHUNKS` | `20` | When asking about specific documents, ones up to this many passages are read whole |
+| `OVERVIEW_CHUNKS` | `10` | Passages spread across a bigger document for "summarize this"-type questions |
+| `ANSWER_MAX_TOKENS` | `1500` | Longest answer; the app says so when an answer is cut short |
 | `DOCUMIND_API_KEY` | empty | When set, the API requires `Authorization: Bearer <key>` |
+| `UPLOADS_ENABLED` | `true` | Turn off on a public deployment |
+| `RATE_LIMIT_*` | `0` (off) | See "Cost and rate limits" |
+| `MODEL_PRICES` | built in | USD per 1M tokens, `{"model": [input, output]}` |
 
 ## Design choices
 
 - **Postgres for everything.** pgvector stores the vectors and Postgres full-text search does the keywords, so there's one database to run, back up and deploy instead of a separate vector store.
 - **Reciprocal Rank Fusion** merges the two result lists using only positions, so a keyword score and a cosine similarity never need to be put on the same scale.
-- **Keyword search matches any word, not all words.** Postgres' `websearch_to_tsquery` requires every word, which misses too much for natural questions, so the query ORs the words and ranking does the rest.
+- **Keyword search is BM25-style.** Postgres' own ranking treats every word alike, so "visa" (in thousands of passages) would count as much as "H-1B" (in a few). Each word's match is weighted by its inverse document frequency, as in BM25, with frequencies cached from `ts_stat` and refreshed after each ingest. Any word may match (not all of them), and hyphenated terms like "H-1B" or "cap-subject" stay whole.
+- **Questions are cleaned up before searching.** Shorthand is mapped to official spelling ("h1b" → "H-1B", "i765" → "I-765"), and with `QUERY_REWRITE=true` a small model (Claude Haiku, a fraction of a cent) adds 1–2 search queries in the documents' own terms. Vector and keyword search run for every query, all lists are fused with RRF, and the reranker scores against the original question. If the rewrite fails, search simply uses the original question.
+- **Partial answers beat "I don't know".** When the documents only cover part of a question (they never mention an "offer letter", say), the model says what's missing and gives the closest rules with citations. "I don't know" is reserved for when nothing relevant is found, and an answer that cites a source is never counted as "I don't know" in evals.
 - **Rerank 20 → 5.** Fusion is fast but rough. A cross-encoder reads the question and passage together, which is more accurate but too slow to run on everything.
 - **A fixed "I don't know" sentence** makes declining easy to detect and measure in evals.
 - **The prompt forbids outside knowledge** and requires a `[n]` after every factual sentence. Citations are mapped back to sources, and numbers that point nowhere are reported as `invalid_citations`.
+- **Chunks follow the document's sections.** Headings like `Volume 2 - …`, `Part F - …`, `Chapter 5 - …`, `C. …` and `2. …` (or Markdown `#` headings) are tracked, chunks never cross a section, and each chunk stores its heading path. The path is embedded with the passage and included in keyword search. A passage that never says "F-1" still matches F-1 questions when its chapter is about F-1 students.
+- **Clean before chunking.** Lines repeated on most pages (a browser's print header/footer, with changing page numbers) are removed, as are menu text and footnote markers like `[59]` that the model could mistake for citations. Hyphens at line breaks are only joined inside words, so `Form I-765` stays intact.
+- **Neighboring context.** Each source comes with up to `NEIGHBOR_CHARS` (600) characters of the passage before and after it in the same section, so a rule that starts in one chunk and ends in the next isn't cut off. Overlap between chunks isn't shown twice.
+- **The prompt asks for exact details:** numbers, deadlines, form numbers and conditions as the sources state them, with the key phrase quoted.
 - **Re-ingest is idempotent:** a content hash skips unchanged files, and a changed file replaces its old chunks in one transaction.
 - **The embedding model is recorded in the database,** and the app refuses to start if it changes, because vectors from different models can't be compared.
+
+## Deploy (Render + Neon)
+
+The live version runs two free Render web services (API and UI) and a free Neon Postgres database. Ollama can't run there, so it uses **Claude for answers** and **OpenAI for embeddings**. `render.yaml` holds all the settings.
+
+**1. Create the database.** Sign up at [neon.tech](https://neon.tech) and create a project. Copy its **connection string** (it starts with `postgresql://` and ends with `?sslmode=require...`) and treat it like a password.
+
+**2. Load your documents into Neon from your PC.** Add `OPENAI_API_KEY=...` to your `.env`, then run this in the `documind` folder, keeping the quotes around the connection string:
+
+```cmd
+docker compose run --rm -e DATABASE_URL="<your Neon connection string>" -e EMBED_PROVIDER=openai -e EMBED_MODEL=text-embedding-3-small -e EMBED_DIM=1536 api python -m app.rag.ingest data/uscis
+```
+
+OpenAI embeds in minutes rather than hours, at $0.02 per million tokens, so even the full 2,800-page manual costs a few cents. This fills only the Neon database; your local one isn't touched.
+
+**3. Push to GitHub:**
+
+```cmd
+git add .
+git commit -m "Add tool calling, cost tracking, rate limiting and Render deploy"
+git push
+```
+
+**4. Deploy on Render.** Sign in at [render.com](https://render.com) with GitHub, then go to **New → Blueprint** and pick your `documind` repo. Render reads `render.yaml` and asks for three secrets: `DATABASE_URL` (the Neon string), `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Click **Apply**. The first build takes several minutes.
+
+**5. Open your live link.** It's the `documind-ui` service's URL on the Render dashboard. Ask a question to check it works, then put the link at the top of this README.
+
+Free Render services go to sleep when nobody uses them, so the first visit after a quiet spell can take a while to load.
 
 ## Development (without Docker)
 
@@ -196,6 +280,9 @@ pytest
 documind/
   app/main.py            FastAPI routes: /chat, /ask, /search, /documents
   app/llm.py             one interface for Claude, OpenAI, Ollama (+ embeddings)
+  app/tools.py           calculator + date tools and the hand-written tool loop
+  app/costs.py           tokens -> dollars
+  app/ratelimit.py       per-visitor and daily limits
   app/config.py          settings from .env
   app/db.py              Postgres + pgvector schema and connection pool
   app/rag/ingest.py      load, clean, chunk, embed, store (also a CLI)
@@ -207,11 +294,10 @@ documind/
   ui/streamlit_app.py    answer + clickable sources, document upload
   data/sample/           sample documents (replace with yours)
   tests/                 end-to-end tests against real Postgres
-  Dockerfile, docker-compose.yml
+  Dockerfile, docker-compose.yml, start.sh
+  render.yaml            Render Blueprint: API + UI as free web services
 ```
 
 ## Not built yet (from the project plan)
 
-- Tool calling with a calculator and today's date (week 2)
-- Langfuse tracing (week 4). Tokens and latency are already logged and returned on every `/ask`
-- Deploying to Render with Supabase/Neon, and rate limiting (week 4)
+- Langfuse tracing (week 4). Tokens, cost and latency are already logged and returned on every request

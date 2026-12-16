@@ -36,6 +36,7 @@ class ChatRequest(BaseModel):
 class Usage(BaseModel):
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cost_usd: float | None = None  # filled in by the API from MODEL_PRICES
 
 
 class ChatResponse(BaseModel):

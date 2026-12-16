@@ -38,6 +38,7 @@ class LoadedDoc:
 class Chunk:
     text: str
     page: int | None
+    section: str | None = None  # e.g. "Volume 2 - Nonimmigrants › Part F - Students (F, M) › Chapter 5 - ..."
 
 
 @dataclass
@@ -78,81 +79,278 @@ def load_bytes(name: str, data: bytes) -> LoadedDoc:
 
 # ---- clean ----------------------------------------------------------------------
 
+# Bump this when cleaning or chunking changes: already-ingested files are then processed
+# again on the next ingest instead of being skipped as "unchanged".
+INGEST_VERSION = 3
+
+# Menu and widget text from web pages saved as PDF (USCIS pages have these)
+_JUNK_LINE = re.compile(r"^(MENU|Guidance|Read More|Resources \(\d+\)|Appendices \(\d+\)|Updates ?\(\d+\)"
+                        r"|Last Reviewed/Updated: .*)$", re.I)
+_FOOTNOTES = re.compile(r"^Footnotes$", re.I)
+_LONE_MARKER = re.compile(r"^\[\d+\]$")  # footnote markers left on their own line
+_FOOTNOTE = re.compile(r"^\[\^ ?(\d+)\]\s*")  # "[^ 70] See 8 CFR ..." at the start of a footnote
+
 
 def clean_text(text: str) -> str:
     text = unicodedata.normalize("NFKC", text)
     text = text.replace("­", "")  # soft hyphens
-    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)  # words hyphenated across PDF lines
+    text = re.sub(r"[\ue000-\uf8ff]", "", text)  # icon-font glyphs from web pages saved as PDF
+    # A hyphen at a line break: "practi-\ncal" is one word split by the line; "I-\n765" or
+    # "F-\n1" is a real hyphen that happens to fall at the end of a line, so keep it.
+    text = re.sub(r"([a-z])-\n([a-z])", r"\1\2", text)
+    text = re.sub(r"(\w)-\n(\w)", r"\1-\2", text)
+    # Footnote markers stuck to a word ("...training.[59]") look like citation numbers to the
+    # model. The footnotes themselves are kept, as "Footnote 59: ...".
+    text = re.sub(r"(?<=[\w.,;:)”’\"])\[\d{1,3}\]", "", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
+def remove_repeated_lines(pages: list[str], share: float = 0.5) -> list[str]:
+    """Drop lines that repeat on at least half the pages, such as a browser's print header and
+    footer ("12/11/26, 12:37 PM Chapter 5 | USCIS", "https://... 3/20"). Digits are ignored when
+    comparing, so a changing page number still counts as the same line."""
+    if len(pages) < 3:
+        return pages
+
+    def key(line: str) -> str:
+        return re.sub(r"\d+", "#", line.strip())
+
+    counts: dict[str, int] = {}
+    for page in pages:
+        for k in {key(line) for line in page.splitlines() if line.strip() and len(line) < 250}:
+            counts[k] = counts.get(k, 0) + 1
+    limit = max(3, share * len(pages))
+    repeated = {k for k, n in counts.items() if n >= limit}
+    return ["\n".join(line for line in page.splitlines() if key(line) not in repeated) for page in pages]
+
+
+# ---- sections ---------------------------------------------------------------------
+
+_LEVELS = ["volume", "part", "chapter", "section", "subsection"]
+_VOLUME = re.compile(r"^Volume \d+ ?[-–] \S.{1,120}$")
+_PART = re.compile(r"^Part [A-Z]{1,2} ?[-–] \S.{1,120}$")
+_CHAPTER = re.compile(r"^Chapter \d+ ?[-–] \S.{1,120}$")
+_LETTER = re.compile(r"^[A-Z]\. \S.{1,90}$")  # "C. F-1 Student Optional Practical Training"
+_NUMBER = re.compile(r"^\d{1,2}\. \S.{1,90}$")  # "2. Post-Completion OPT"
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+
+
+def _looks_like_title(text: str) -> bool:
+    """Short, no sentence punctuation at the end, mostly Capitalized Words. This separates
+    headings like "B. Eligibility Requirements" from list items like "1. Apply within 60 days."""
+    if len(text) > 95 or text.endswith((".", ";", ":", ",", "?")):
+        return False
+    words = [w for w in re.findall(r"[A-Za-z][\w'’-]*", text) if len(w) > 3]
+    return bool(words) and sum(w[0].isupper() for w in words) / len(words) >= 0.6
+
+
+class SectionTracker:
+    """Follows the document's headings so every passage knows where it sits, e.g.
+    "Volume 2 - Nonimmigrants › Part F - Students (F, M) › Chapter 5 - Practical Training"."""
+
+    def __init__(self) -> None:
+        self.path: dict[str, str] = {}
+        self.md: list[tuple[int, str]] = []
+
+    @property
+    def current(self) -> str | None:
+        if self.md:
+            return " › ".join(text for _, text in self.md)
+        parts = [self.path[level] for level in _LEVELS if level in self.path]
+        return " › ".join(parts) or None
+
+    def _set(self, level: str, text: str) -> None:
+        i = _LEVELS.index(level)
+        for lower in _LEVELS[i:]:
+            self.path.pop(lower, None)
+        self.path[level] = text
+
+    def update(self, line: str) -> bool:
+        """If the line is a heading, move to it and return True."""
+        m = _MD_HEADING.match(line)
+        if m:
+            level = len(m.group(1))
+            self.md = [(lv, t) for lv, t in self.md if lv < level] + [(level, m.group(2))]
+            return True
+        if _VOLUME.match(line):
+            self._set("volume", line)
+        elif _PART.match(line):
+            self._set("part", line)
+        elif _CHAPTER.match(line):
+            self._set("chapter", line)
+        elif _LETTER.match(line) and _looks_like_title(line[3:]):
+            self._set("section", line)
+        elif _NUMBER.match(line) and "section" in self.path and _looks_like_title(line.split(". ", 1)[1]):
+            self._set("subsection", line)
+        else:
+            return False
+        return True
+
+    def footnotes(self) -> None:
+        """Footnotes come at the end of a chapter: file them under the chapter, not its last section."""
+        if "chapter" in self.path:
+            self._set("section", "Footnotes")
+
+    def breadcrumb(self, line: str) -> bool:
+        """Web pages saved as PDF start with "Home > Policy Manual > Volume 2 - ... > Part F - ... >".
+        Use it to set the section, then drop it from the text."""
+        if not (line.startswith("Home >") or line.count(" > ") >= 2):
+            return False
+        for segment in line.split(">"):
+            if segment.strip():
+                self.update(segment.strip())
+        return True
+
+
 # ---- chunk ----------------------------------------------------------------------
 
-_SENTENCE = re.compile(r"(?<=[.!?])\s+")
+# Split long text after sentence ends and semicolons (long lists of requirements use ";").
+_SENTENCE = re.compile(r"(?<=[.!?;])\s+")
+
+
+@dataclass
+class Unit:
+    """A paragraph (or piece of one) with where it came from."""
+    text: str
+    page: int | None
+    section: str | None
+    heading: bool = False  # the heading line itself
 
 
 def estimate_tokens(text: str) -> int:
     return round(len(text.split()) / 0.75)
 
 
-def _units(text: str, max_words: int) -> list[str]:
-    """Paragraphs, split into sentences (and then words) only when too long."""
+def _split_long(text: str, max_words: int) -> list[str]:
+    if len(text.split()) <= max_words:
+        return [text]
     out: list[str] = []
-    for para in re.split(r"\n\s*\n", text):
-        para = " ".join(para.split())
-        if not para:
-            continue
-        if len(para.split()) <= max_words:
-            out.append(para)
-            continue
-        for sent in _SENTENCE.split(para):
-            words = sent.split()
-            for i in range(0, len(words), max_words):
-                out.append(" ".join(words[i : i + max_words]))
+    for sent in _SENTENCE.split(text):
+        words = sent.split()
+        for i in range(0, len(words), max_words):
+            out.append(" ".join(words[i : i + max_words]))
     return out
 
 
-def chunk_text(text: str, chunk_tokens: int = 600, overlap: float = 0.12, page: int | None = None) -> list[Chunk]:
-    """Pack paragraphs into ~chunk_tokens chunks. Each chunk starts with the last ~overlap
-    fraction of the previous one, so a fact split across a boundary is still found."""
+def document_units(pages: list[str], max_words: int, paged: bool) -> list[Unit]:
+    """Clean every page, follow its headings and break it into paragraph units.
+    A paragraph that runs onto the next page stays one paragraph (credited to the page it
+    starts on), so a sentence is never cut in half at a page break."""
+    if paged:
+        pages = remove_repeated_lines(pages)
+    tracker = SectionTracker()
+    units: list[Unit] = []
+    buf: list[str] = []
+    buf_page: list[int | None] = [None]  # page the buffered paragraph started on
+
+    def flush(section: str | None) -> None:
+        text = " ".join(buf).strip()
+        buf.clear()
+        for piece in _split_long(text, max_words):
+            if piece:
+                units.append(Unit(piece, buf_page[0], section))
+
+    for page_no, raw in enumerate(pages, start=1):
+        page = page_no if paged else None
+        for line in clean_text(raw).split("\n"):
+            line = line.strip()
+            before = tracker.current  # text read so far belongs to this section
+            if not line:
+                flush(before)
+                continue
+            if _LONE_MARKER.match(line) or _JUNK_LINE.match(line):
+                continue
+            if _FOOTNOTES.match(line):  # chapter footnotes get their own section
+                flush(before)
+                tracker.footnotes()
+                continue
+            if tracker.breadcrumb(line):
+                flush(before)
+                continue
+            line = _FOOTNOTE.sub(lambda m: f"Footnote {m.group(1)}: ", line)
+            if tracker.update(line):
+                flush(before)
+                units.append(Unit(_MD_HEADING.sub(r"\2", line), page, tracker.current, heading=True))
+                continue
+            if not buf:
+                buf_page[0] = page
+            buf.append(line)
+    flush(tracker.current)
+    return units
+
+
+def chunk_units(units: list[Unit], chunk_tokens: int = 600, overlap: float = 0.12) -> list[Chunk]:
+    """Pack units into ~chunk_tokens chunks that never cross a section boundary, so each chunk
+    is about one topic. Each chunk starts with the last ~overlap fraction of the previous one in
+    the same section. A section with only a heading and no text of its own (like a line of a
+    table of contents, or "Chapter 5" right before "A. General") is merged into the next one."""
     max_words = max(20, int(chunk_tokens * 0.75))
     overlap_words = int(max_words * overlap)
+
+    groups: list[list[Unit]] = []
+    for u in units:
+        if groups and (groups[-1][-1].section == u.section or all(x.heading for x in groups[-1])):
+            groups[-1].append(u)
+        else:
+            groups.append([u])
+
+    def words(us: list[Unit]) -> int:
+        return sum(len(u.text.split()) for u in us)
+
     chunks: list[Chunk] = []
-    current: list[str] = []
-    new_words = 0  # words in `current` that aren't carried-over overlap
+    for group in groups:
+        current: list[Unit] = []
+        new: list[Unit] = []  # units in `current` that aren't carried-over overlap
 
-    def words(units: list[str]) -> int:
-        return sum(len(u.split()) for u in units)
+        def emit() -> None:
+            # A merged group can mix sections: label the chunk with the one most of its words are in.
+            weight: dict[str | None, int] = {}
+            for u in new:
+                weight[u.section] = weight.get(u.section, 0) + len(u.text.split())
+            section = max(weight, key=lambda k: weight[k])
+            chunks.append(Chunk("\n\n".join(u.text for u in current), new[0].page, section))
 
-    for unit in _units(text, max_words):
-        if current and words(current) + len(unit.split()) > max_words and new_words > 0:
-            chunks.append(Chunk("\n\n".join(current), page))
-            carry: list[str] = []
-            for u in reversed(current):  # take whole trailing units up to the overlap budget
-                if words(carry) + len(u.split()) > overlap_words:
-                    break
-                carry.insert(0, u)
-            if not carry and overlap_words:  # last paragraph is bigger than the budget: take its tail
-                carry = [" ".join(current[-1].split()[-overlap_words:])]
-            current, new_words = carry, 0
-        current.append(unit)
-        new_words += len(unit.split())
-    if current and new_words > 0:
-        chunks.append(Chunk("\n\n".join(current), page))
+        for u in group:
+            if current and new and words(current) + len(u.text.split()) > max_words:
+                emit()
+                carry: list[Unit] = []
+                for prev in reversed(current):  # whole trailing units up to the overlap budget
+                    if words(carry) + len(prev.text.split()) > overlap_words:
+                        break
+                    carry.insert(0, prev)
+                if not carry and overlap_words:  # last unit is bigger than the budget: take its tail
+                    last = current[-1]
+                    carry = [Unit(" ".join(last.text.split()[-overlap_words:]), last.page, last.section)]
+                current, new = carry, []
+            current.append(u)
+            new.append(u)
+        if current and new:
+            emit()
     return chunks
 
 
+def chunk_text(text: str, chunk_tokens: int = 600, overlap: float = 0.12, page: int | None = None) -> list[Chunk]:
+    """Chunk plain text that has no headings (kept for simple uses and tests)."""
+    max_words = max(20, int(chunk_tokens * 0.75))
+    units = [Unit(p, page, None) for para in re.split(r"\n\s*\n", text)
+             for p in _split_long(" ".join(para.split()), max_words) if p]
+    return chunk_units(units, chunk_tokens, overlap)
+
+
 def chunk_document(doc: LoadedDoc, settings: Settings) -> list[Chunk]:
-    paged = len(doc.pages) > 1
-    out: list[Chunk] = []
-    for i, page_text in enumerate(doc.pages, start=1):
-        cleaned = clean_text(page_text)
-        if cleaned:
-            out.extend(chunk_text(cleaned, settings.chunk_tokens, settings.chunk_overlap, i if paged else None))
-    return out
+    max_words = max(20, int(settings.chunk_tokens * 0.75))
+    units = document_units(doc.pages, max_words, paged=len(doc.pages) > 1)
+    return chunk_units(units, settings.chunk_tokens, settings.chunk_overlap)
+
+
+def embedding_text(title: str, chunk: Chunk) -> str:
+    """What gets embedded: the passage plus where it sits. A passage that never says "F-1"
+    still matches F-1 questions when its heading path does."""
+    header = f"{title}\n{chunk.section}" if chunk.section else title
+    return f"{header}\n\n{chunk.text}"
 
 
 # ---- embed + store --------------------------------------------------------------
@@ -169,7 +367,7 @@ async def ingest_document(pool: AsyncConnectionPool, embedder: Embedder, setting
     chunks = chunk_document(doc, settings)
     if not chunks:
         raise ValueError(f"no text could be extracted from {source} (scanned PDF? try OCR first)")
-    vectors = await embedder.embed([c.text for c in chunks], kind="document")
+    vectors = await embedder.embed([embedding_text(doc.title, c) for c in chunks], kind="document")
 
     async with pool.connection() as conn, conn.transaction():
         if row:
@@ -179,8 +377,10 @@ async def ingest_document(pool: AsyncConnectionPool, embedder: Embedder, setting
             (source, doc.title, content_hash, len(chunks)))).fetchone())[0]
         async with conn.cursor() as cur:
             await cur.executemany(
-                "INSERT INTO chunks (document_id, chunk_index, page, text, embedding) VALUES (%s, %s, %s, %s, %s)",
-                [(doc_id, i, c.page, c.text, np.asarray(v, dtype=np.float32)) for i, (c, v) in enumerate(zip(chunks, vectors))],
+                "INSERT INTO chunks (document_id, chunk_index, page, section, text, embedding) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                [(doc_id, i, c.page, c.section, c.text, np.asarray(v, dtype=np.float32))
+                 for i, (c, v) in enumerate(zip(chunks, vectors))],
             )
     return IngestResult(doc_id, source, doc.title, len(chunks), "updated" if row else "added")
 
@@ -188,7 +388,8 @@ async def ingest_document(pool: AsyncConnectionPool, embedder: Embedder, setting
 async def ingest_bytes(pool: AsyncConnectionPool, embedder: Embedder, settings: Settings,
                        name: str, data: bytes) -> IngestResult:
     doc = load_bytes(name, data)
-    return await ingest_document(pool, embedder, settings, name, doc, hashlib.sha256(data).hexdigest())
+    content_hash = hashlib.sha256(f"v{INGEST_VERSION}:".encode() + data).hexdigest()
+    return await ingest_document(pool, embedder, settings, name, doc, content_hash)
 
 
 # ---- command line ---------------------------------------------------------------

@@ -4,7 +4,7 @@ Runs every question in eval_set.jsonl through the running API and reports:
   - Retrieval hit rate@5: did an expected source appear in the top 5 sources?
   - Answer correctness: an LLM judge compares the answer with the expected answer.
   - "I don't know" accuracy: did it decline exactly when the documents can't answer?
-  - Citation rate, average latency and tokens.
+  - Citation rate, median latency, average tokens and cost per question.
 
 Usage (with the API running on localhost:8000):
     python evals/run_evals.py
@@ -59,6 +59,7 @@ class Result:
     latency_ms: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cost_usd: float | None = None
     error: str | None = None
 
 
@@ -122,6 +123,7 @@ def run_one(client: httpx.Client, args, item: dict, config: str, rerank: bool) -
     res.cited = [s["source"] for s in data["citations"]]
     res.latency_ms = data["latency"]["total_ms"]
     res.input_tokens, res.output_tokens = data["usage"]["input_tokens"], data["usage"]["output_tokens"]
+    res.cost_usd = data["usage"].get("cost_usd")
 
     if item["answerable"]:
         res.hit_at_5 = any(src in res.sources[:5] for src in item["expected_sources"])
@@ -150,6 +152,7 @@ def summarize(results: list[Result]) -> dict[str, str]:
     unans = [r for r in ok if not r.answerable]
     lat = [r.latency_ms for r in ok if r.latency_ms is not None]
     tok = [(r.input_tokens or 0) + (r.output_tokens or 0) for r in ok if r.input_tokens is not None]
+    costs = [r.cost_usd for r in ok if r.cost_usd is not None]
     return {
         "Retrieval hit rate@5": pct([r.hit_at_5 for r in ans if r.hit_at_5 is not None]),
         "Answer correctness (answerable)": pct([r.correct for r in ans if r.correct is not None]),
@@ -160,6 +163,7 @@ def summarize(results: list[Result]) -> dict[str, str]:
         "Overall correct": pct([r.correct for r in ok if r.correct is not None]),
         "Median latency": f"{statistics.median(lat):,.0f} ms" if lat else "n/a",
         "Avg tokens / question": f"{statistics.mean(tok):,.0f}" if tok else "n/a",
+        "Avg cost / question": f"${statistics.mean(costs):.4f}" if costs else "n/a",
         "Errors": str(len(results) - len(ok)),
     }
 

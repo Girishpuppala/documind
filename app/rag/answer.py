@@ -13,9 +13,20 @@ SYSTEM_PROMPT = f"""You answer questions using ONLY the numbered sources provide
 
 Rules:
 - After every factual sentence, cite the source(s) it came from, like [1] or [2][3].
+- Be precise. Give numbers, durations, deadlines, dates, form numbers and fees exactly as the
+  sources state them, with the conditions and exceptions that apply. Don't round or generalize.
+- When the exact wording of a rule matters, quote the key phrase from the source.
+- If sources differ or a rule has several cases, give each case separately.
+- Text marked "…" before or after a source is surrounding context from the same section; you
+  may use it, citing that source's number.
 - Only cite source numbers that exist. Never invent facts or sources.
-- If the sources don't contain the answer, reply with exactly: {IDK_ANSWER}
+- If the sources only partly answer the question, or use different terms than the question
+  (for example they never mention an "offer letter"), say what they don't cover in one short
+  sentence, then give the closest relevant rules they do contain, with citations.
+- Reply with exactly "{IDK_ANSWER}" only when nothing in the sources is relevant.
 - Don't use outside knowledge, even if you're confident.
+- For broad questions ("what does this say?", "summarize it"), give a short overview of at most
+  6 bullet points with the most important facts, then suggest 2 specific follow-up questions.
 - Be concise and answer in the language of the question."""
 
 _CITE = re.compile(r"\[(\d+(?:\s*[,;]\s*\d+)*)\]")
@@ -28,12 +39,23 @@ _IDK_PATTERNS = re.compile(
 
 
 def source_label(h: Hit) -> str:
-    return f"{h.title} ({h.source}{f', page {h.page}' if h.page else ''})"
+    label = f"{h.title} ({h.source}{f', page {h.page}' if h.page else ''})"
+    return f"{label}\nSection: {h.section}" if h.section else label
 
 
-def build_messages(question: str, hits: list[Hit]) -> list[Message]:
-    blocks = [f"[{i}] {source_label(h)}\n{h.text}" for i, h in enumerate(hits, start=1)]
-    user = "Sources:\n\n" + "\n\n---\n\n".join(blocks) + f"\n\nQuestion: {question}"
+def source_block(i: int, h: Hit) -> str:
+    parts = [f"[{i}] {source_label(h)}"]
+    if h.context_before:
+        parts.append(f"…{h.context_before}")
+    parts.append(h.text)
+    if h.context_after:
+        parts.append(f"{h.context_after}…")
+    return "\n".join(parts)
+
+
+def build_messages(question: str, hits: list[Hit], note: str = "") -> list[Message]:
+    blocks = [source_block(i, h) for i, h in enumerate(hits, start=1)]
+    user = (f"{note}\n\n" if note else "") + "Sources:\n\n" + "\n\n---\n\n".join(blocks) + f"\n\nQuestion: {question}"
     return [Message(role="system", content=SYSTEM_PROMPT), Message(role="user", content=user)]
 
 
@@ -50,6 +72,7 @@ def extract_citations(answer: str, n_sources: int) -> tuple[list[int], list[int]
     return valid, invalid
 
 
-def is_idk(answer: str) -> bool:
-    """Did the model say the documents don't answer the question?"""
-    return bool(_IDK_PATTERNS.search(answer))
+def is_idk(answer: str, cited: int = 0) -> bool:
+    """Did the model decline? An answer that cites sources is a (partial) answer, even if it
+    says the documents don't cover everything."""
+    return cited == 0 and bool(_IDK_PATTERNS.search(answer))

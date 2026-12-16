@@ -50,6 +50,17 @@ class Settings(BaseSettings):
     rerank_candidates: int = 20  # fused results passed to the reranker
     top_k: int = 5  # chunks given to the model as sources
     rrf_k: int = 60  # Reciprocal Rank Fusion constant
+    neighbor_chars: int = 600  # text from the passages just before/after each source (0 = off)
+    # Before searching, a small model rewrites the question into the documents' own terms
+    # ("h1b offer letter" -> "H-1B cap-subject petition", "OPT employer reporting requirements").
+    query_rewrite: bool = True
+    # Asking about specific documents: ones this small are given to the model whole (no search),
+    # so "what does it say?" gets a complete answer. Broad questions about bigger documents get
+    # passages spread across the whole document instead of search results.
+    whole_doc_chunks: int = 20
+    overview_chunks: int = 10
+    answer_max_tokens: int = 1500
+    rewrite_models: dict[str, str] = {"anthropic": "claude-haiku-5-5"}  # others use their default model
 
     # Reranking: flashrank = local cross-encoder (free, CPU), cohere = Cohere Rerank API, none
     rerank_provider: Literal["flashrank", "cohere", "none"] = "flashrank"
@@ -60,6 +71,24 @@ class Settings(BaseSettings):
     cohere_rerank_model: str = "rerank-v3.5"
 
     max_upload_mb: int = 25
+    uploads_enabled: bool = True  # turn off on a public deployment so strangers can't add documents
+
+    # Rate limiting (0 = off). Turn these on for a public deployment: every question costs money.
+    rate_limit_per_minute: int = 0  # per visitor (IP address)
+    rate_limit_per_day: int = 0  # per visitor
+    rate_limit_global_per_day: int = 0  # all visitors together: a hard cap on your daily spend
+
+    # USD per 1M tokens: [input, output]. Ollama is always free. Checked December 2026 against
+    # platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
+    # Prices change: override with MODEL_PRICES='{"model-name": [input, output]}'.
+    model_prices: dict[str, list[float]] = {
+        "claude-sonnet-5-5": [2.0, 10.0],
+        "claude-opus-5-5": [4.0, 20.0],
+        "claude-haiku-5-5": [0.10, 0.50],  # prompts over 100k tokens cost more; DocuMind's are far smaller
+        "claude-fable-5-2": [8.0, 40.0],
+        "gpt-5.6-sol": [4.0, 20.0],
+        "text-embedding-3-small": [0.02, 0.0],
+    }
 
 
 @lru_cache
