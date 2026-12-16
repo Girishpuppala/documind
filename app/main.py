@@ -211,7 +211,7 @@ class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     top_k: int | None = Field(None, ge=1, le=50)
     mode: Mode = "hybrid"
-    rerank: bool = True
+    rerank: bool = False  # off by default: it lowered accuracy on the USCIS evals
     document_ids: list[int] | None = Field(None, description="Only search these documents (default: all)")
 
 
@@ -235,7 +235,7 @@ class AskRequest(BaseModel):
     model: str | None = None
     top_k: int | None = Field(None, ge=1, le=20, description="Number of sources given to the model")
     mode: Mode = "hybrid"
-    rerank: bool = True
+    rerank: bool = False  # off by default: it lowered accuracy on the USCIS evals
     temperature: float | None = Field(None, ge=0, le=2)
     max_tokens: int | None = Field(None, gt=0)
     stream: bool = False

@@ -305,7 +305,7 @@ with st.container(key="topbar"):
         st.text_input("Model name", key="model", placeholder=default_model, help="Leave empty for the default")
         st.segmented_control("Search", ["hybrid", "vector", "keyword"], key="mode", default="hybrid",
                              help="Hybrid combines meaning-based and keyword search")
-        st.toggle("Rerank results", key="rerank", value=True)
+        st.toggle("Rerank results", key="rerank", value=False)
         st.slider("Passages given to the model", 1, 10, 5, key="top_k")
         st.toggle("Show sources", key="show_sources")
         st.toggle("Show cost and speed", key="show_details")
@@ -396,7 +396,7 @@ if question:
     st.html(f'<div class="q">{html.escape(question)}</div>')
     state: dict = {"sources": [], "done": {}, "error": None}
     body = {"question": question, "provider": st.session_state.get("provider"), "model": st.session_state.get("model") or None,
-            "mode": st.session_state.get("mode") or "hybrid", "rerank": st.session_state.get("rerank", True),
+            "mode": st.session_state.get("mode") or "hybrid", "rerank": st.session_state.get("rerank", False),
             "top_k": st.session_state.get("top_k", 5), "stream": True,
             "document_ids": st.session_state.scope or None}
     status_box = st.empty()

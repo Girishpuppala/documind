@@ -218,14 +218,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--set", type=Path, default=HERE / "uscis_eval_set.jsonl", help="eval set file")
     ap.add_argument("--out", type=Path, default=HERE / "results.md", help="markdown report path")
     ap.add_argument("--compare", action="store_true", help="run with reranking off and on")
-    ap.add_argument("--no-rerank", action="store_true", help="single run without reranking")
+    ap.add_argument("--rerank", action="store_true", help="single run with reranking (default: without)")
+    ap.add_argument("--no-rerank", action="store_true", help=argparse.SUPPRESS)  # the default now; kept for old commands
     ap.add_argument("--limit", type=int, help="only the first N questions")
     ap.add_argument("--api-key", help="DOCUMIND_API_KEY, if the API requires one")
     args = ap.parse_args(argv)
 
     items = load_set(args.set)[: args.limit]
     runs = [("no rerank", False), ("rerank", True)] if args.compare else \
-        [("no rerank", False)] if args.no_rerank else [("rerank", True)]
+        [("rerank", True)] if args.rerank else [("no rerank", False)]
     headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
 
     configs: dict[str, list[Result]] = {}

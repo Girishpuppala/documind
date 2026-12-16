@@ -298,7 +298,7 @@ def test_cohere_reranker_reorders(env, router):
     from app.main import app
     with TestClient(app) as c:
         upload_samples(c)
-        hits = c.post("/search", json={"query": "pricing plans", "top_k": 3}).json()
+        hits = c.post("/search", json={"query": "pricing plans", "top_k": 3, "rerank": True}).json()
         assert hits[0]["text"] == sent[0][-1] and hits[0]["scores"]["rerank"] == round(0.01 * len(sent[0]), 3)
         assert [h["scores"]["rerank"] for h in hits] == sorted([h["scores"]["rerank"] for h in hits], reverse=True)
         assert c.post("/search", json={"query": "pricing plans", "rerank": False}).status_code == 200
@@ -324,7 +324,7 @@ def test_flashrank_reranker(env, router, monkeypatch):
     from app.main import app
     with TestClient(app) as c:
         upload_samples(c)
-        hits = c.post("/search", json={"query": "workspace plans", "top_k": 2}).json()
+        hits = c.post("/search", json={"query": "workspace plans", "top_k": 2, "rerank": True}).json()
         assert "AES-256" in hits[0]["text"]
 
 

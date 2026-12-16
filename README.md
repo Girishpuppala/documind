@@ -5,11 +5,11 @@ Ask questions about a set of documents and get answers with citations, plus an e
 - **One API for three model providers:** Claude, OpenAI or Ollama (free, runs on your PC)
 - **Hybrid search:** vector (meaning) search plus BM25-style keyword search in Postgres, merged with Reciprocal Rank Fusion
 - **Understands how people ask:** shorthand like "h1b", "f1" or "i765" becomes "H-1B", "F-1" and "Form I-765", and a small model rewrites casual questions into the documents' own terms before searching
-- **Reranking:** the top 20 results are re-scored down to 5 with a local cross-encoder (FlashRank) or Cohere Rerank
+- **Reranking (optional):** the top 20 results can be re-scored down to 5 with a local cross-encoder (FlashRank) or Cohere Rerank. It's off by default because on the USCIS manual it lowered accuracy (see [Evals](#evals))
 - **Ask about one document:** upload a file and DocuMind switches to asking about just that file (an "Asking about" chip shows it; clear it to search everything). Small documents are read whole, so "what does it say?" or "summarize it" gets a complete answer; broad questions about big documents get passages spread across the whole document
 - **Citations:** every answer cites numbered sources `[1]`, which link back to the exact passage and its section (e.g. *Volume 2 › Part F › Chapter 5 › C. F-1 Student Optional Practical Training*)
 - **Section-aware:** passages never mix two sections, search knows each passage's heading path, and the model also sees the text just before and after each source
-- **Evals:** 40 questions measure retrieval hit rate@5, answer correctness (LLM-as-judge) and "I don't know" accuracy
+- **Evals:** 40 questions about the USCIS Policy Manual, each checked against the page that states the answer. **98% overall correct, 33 of 34 answerable questions right and 6 of 6 unanswerable ones declined**, at about 1.5¢ and 6 seconds per answer
 - **Tool calling:** `/chat` can use a calculator and today's date, with a hand-written tool loop for all three providers
 - **Cost and rate limits:** every answer reports tokens, cost in dollars and latency, and public deployments are protected by per-visitor and daily limits
 - **Clean chat UI** (Streamlit): starter questions, numbered citation chips, source cards that open to the passage with the key sentence highlighted, and settings tucked into menus
@@ -148,30 +148,52 @@ Over a limit, the API answers `429` with a `Retry-After` header. The UI passes e
 
 ## Evals
 
-`evals/eval_set.jsonl` has 40 questions about the sample documents, 5 of which the documents can't answer. One per line:
+`evals/uscis_eval_set.jsonl` has 40 questions about the 2,840-page USCIS Policy Manual: 34 whose answers are in it and 6 it can't answer (processing times, consulate wait times, the Super Bowl). Each answerable question lists every page that states the fact, found by searching the manual's text, not by eye:
 
 ```json
-{"id": "q01", "question": "...", "expected_answer": "...", "expected_sources": ["pricing.md"], "answerable": true}
+{"id": "u18", "question": "What is the maximum time to respond to a Request for Evidence?", "expected_answer": "12 weeks (84 days); officers cannot grant additional time.", "expected_pages": [334], "answerable": true}
 ```
 
-Run it while the stack is up:
+### Results
+
+Answers by Claude Sonnet 5.5, graded by Claude Haiku 5.5 (LLM-as-judge). Full per-question report: [evals/results.md](evals/results.md).
+
+| Metric | Before fixes, no rerank | Before fixes, rerank | **After fixes, no rerank** | After fixes, rerank |
+|---|---|---|---|---|
+| Retrieval hit rate@5 (right page in top 5) | 91% (31/34) | 94% (32/34) | **91% (31/34)** | 94% (32/34) |
+| Answer correctness (34 answerable) | 91% (30/33)* | 88% (30/34) | **97% (33/34)** | 88% (30/34) |
+| Correctly said "I don't know" (6 unanswerable) | 50% (3/6) | 50% (3/6) | **100% (6/6)** | 100% (6/6) |
+| Wrongly declined an answerable question | 0/34 | 0/34 | **0/34** | 2/34 |
+| **Overall correct (40)** | 85% (33/39)* | 83% (33/40) | **98% (39/40)** | 90% (36/40) |
+| Answers with citations | 100% | 100% | **100%** | 100% |
+| Median latency | 4.1 s | 7.1 s | **6.0 s** | 8.6 s |
+| Avg cost per question | $0.0145 | $0.0139 | **$0.0149** | $0.0141 |
+
+\* One "before" answer couldn't be graded, so it's out of 33.
+
+**What the evals caught.** The first run exposed two bugs, both fixed in the "after" columns:
+
+1. **Query rewriting never ran.** Newer Claude models reject the `temperature` setting, the rewrite call failed, and DocuMind quietly fell back to searching the raw question. It now retries without `temperature` and remembers which models reject it.
+2. **"I don't know" was under-counted.** Claude often declines and then lists related rules with citations, and the old check treated any cited answer as an answer. A decline now has to open with the exact "I don't know" sentence, and the UI shows the related rules under a "Not found in the documents" note.
+
+**What the evals decided.** Cross-encoder reranking (FlashRank) was meant to sharpen the top 5, but here it made answers worse (90% vs 98% overall) and slower (+2.5 s). On a legal manual where neighbouring passages look alike, it sometimes swapped out the passage that states the rule. So reranking is **off by default** (a toggle in the UI and in the API).
+
+### Run it yourself
+
+With the stack up:
 
 ```cmd
-docker compose exec api python evals/run_evals.py --compare
+docker compose exec api python evals/run_evals.py --provider anthropic --compare
 ```
 
-`--compare` runs everything twice, without and with reranking, so you can see what reranking adds. Results are written to `evals/results.md` (a markdown table to paste in this README) and `evals/results.jsonl` (every answer).
+`--compare` runs every question twice, without and with reranking. Results go to `evals/results.md` and `evals/results.jsonl`. Other flags: `--judge-provider`, `--limit 5` for a quick check, `--set evals/eval_set.jsonl` for the small set about the sample docs. A small local model like `llama3.2` is a weak judge, so use Claude or OpenAI for grades you publish.
 
 | Metric | Meaning |
 |---|---|
-| Retrieval hit rate@5 | An expected source was among the 5 sources given to the model |
-| Answer correctness | An LLM judge says the answer matches the expected answer |
-| "I don't know" accuracy | It declined exactly when the documents can't answer |
+| Retrieval hit rate@5 | One of the 5 sources given to the model is within one page of a page that states the answer |
+| Answer correctness | The judge says the answer states the expected key facts |
+| Correctly said "I don't know" | It declined a question the manual can't answer |
 | Answers with citations | Share of answers that cite at least one source |
-
-Useful flags: `--provider anthropic`, `--judge-provider anthropic` (a stronger judge gives more reliable grades), `--limit 5` for a quick check. A small local model like `llama3.2` is a weak judge, so use Claude or OpenAI for grades you'll publish.
-
-**Eval results:** *run the evals and paste the table here.*
 
 ## Configuration
 
