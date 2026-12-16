@@ -129,7 +129,7 @@ async def _anthropic(llm: LLM, req: ChatRequest, calls: list[ToolCall], usage: U
     payload["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
                         for t in TOOLS]
     for _ in range(MAX_TOOL_STEPS):
-        data = await _post_json(llm.client, llm.name, llm._url, payload, llm._headers)
+        data = await llm.send(payload)  # drops temperature if the model rejects it
         u = data.get("usage") or {}
         _add(usage, u.get("input_tokens"), u.get("output_tokens"))
         blocks = data.get("content", [])

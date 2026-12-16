@@ -156,6 +156,10 @@ def test_citation_parsing_and_idk():
     assert is_idk(IDK_ANSWER)
     assert is_idk("The provided documents do not contain that information.")
     assert not is_idk("Refunds take 5 to 10 business days [1].")
+    # Declining, then adding related rules with citations, is still a decline
+    assert is_idk(IDK_ANSWER + "\n\nThe sources don't give processing times. Related:\n- Motions take 30 days [1].", 1)
+    # A partial answer that says what's missing and then answers is not
+    assert not is_idk("The sources don't mention offer letters, but OPT employers must report [1].", 1)
 
 
 # ---- API tests ------------------------------------------------------------------
@@ -374,6 +378,28 @@ def test_eval_set_is_well_formed():
         assert set(it["expected_sources"]) <= names, it["id"]
 
 
+def test_uscis_eval_set_is_well_formed():
+    items = [json.loads(l) for l in (ROOT / "evals" / "uscis_eval_set.jsonl").read_text().splitlines()]
+    assert len(items) == 40 and len({it["id"] for it in items}) == 40
+    assert sum(not it["answerable"] for it in items) == 6
+    for it in items:
+        assert it["question"] and it["expected_answer"], it["id"]
+        if it["answerable"]:
+            assert it["expected_pages"] and all(1 <= p <= 2840 for p in it["expected_pages"]), it["id"]
+
+
+def test_retrieval_hit_matches_pages_within_one():
+    sys.path.insert(0, str(ROOT / "evals"))
+    import run_evals
+    item = {"expected_sources": [], "expected_pages": [479]}
+    src = lambda page: {"source": "policy-manual/Policy Manual _ USCIS.pdf", "page": page}
+    assert run_evals.retrieval_hit(item, [src(10), src(480)])
+    assert run_evals.retrieval_hit(item, [src(478)])
+    assert not run_evals.retrieval_hit(item, [src(477), src(481), src(None)])
+    assert run_evals.retrieval_hit({"expected_sources": ["Policy Manual _ USCIS.pdf"], "expected_pages": []}, [src(5)])
+    assert not run_evals.retrieval_hit({"expected_sources": ["other.pdf"], "expected_pages": [479]}, [src(479)])
+
+
 # ---- tools, cost, rate limits, uploads switch ----------------------------------
 
 from app.costs import cost_usd  # noqa: E402
@@ -464,6 +490,38 @@ def test_chat_tools_with_claude(env, router):
     first, second = (json.loads(call.request.content) for call in route.calls)
     assert {t["name"] for t in first["tools"]} == {"calculator", "get_current_date"}
     assert second["messages"][-1]["content"][0] == {"type": "tool_result", "tool_use_id": "tu_1", "content": "391"}
+
+
+def test_claude_models_that_reject_temperature_are_retried_without_it(env, router):
+    """Newer Claude models answer 400 to `temperature`: retry without it, then stop sending it."""
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    from app.llm import AnthropicLLM
+    AnthropicLLM._no_temperature.clear()
+    AnthropicLLM._temperature_ok.clear()
+
+    def anthropic(request):
+        body = json.loads(request.content)
+        if "temperature" in body:
+            return respx.MockResponse(400, json={"type": "error", "error": {
+                "type": "invalid_request_error", "message": "`temperature` is deprecated for this model."}})
+        return respx.MockResponse(200, json={"model": body["model"], "stop_reason": "end_turn",
+                                             "usage": {"input_tokens": 5, "output_tokens": 3},
+                                             "content": [{"type": "text", "text": "ok"}]})
+
+    route = router.post("https://api.anthropic.com/v1/messages").mock(side_effect=anthropic)
+    from app.main import app
+    body = {"provider": "anthropic", "model": "claude-haiku-5-5", "temperature": 0,
+            "messages": [{"role": "user", "content": "hi"}]}
+    with TestClient(app) as c:
+        r = c.post("/chat", json=body)
+        assert r.status_code == 200 and r.json()["content"] == "ok", r.text
+        assert len(route.calls) == 2  # rejected once, then retried without temperature
+        assert c.post("/chat", json=body).status_code == 200
+        assert len(route.calls) == 3  # remembered: no second rejection
+        assert c.post("/chat", json={**body, "use_tools": True}).status_code == 200
+    assert all("temperature" not in json.loads(call.request.content) for call in route.calls[1:])
+    AnthropicLLM._no_temperature.clear()
 
 
 def test_chat_tools_with_openai(env, router):

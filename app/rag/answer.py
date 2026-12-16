@@ -23,7 +23,9 @@ Rules:
 - If the sources only partly answer the question, or use different terms than the question
   (for example they never mention an "offer letter"), say what they don't cover in one short
   sentence, then give the closest relevant rules they do contain, with citations.
-- Reply with exactly "{IDK_ANSWER}" only when nothing in the sources is relevant.
+- If the sources don't answer the question itself, begin your reply with exactly "{IDK_ANSWER}"
+  You may then add up to 3 short bullets of closely related rules they do contain, with citations.
+  Never begin that way when you can answer the question, even partly.
 - Don't use outside knowledge, even if you're confident.
 - For broad questions ("what does this say?", "summarize it"), give a short overview of at most
   6 bullet points with the most important facts, then suggest 2 specific follow-up questions.
@@ -73,6 +75,17 @@ def extract_citations(answer: str, n_sources: int) -> tuple[list[int], list[int]
 
 
 def is_idk(answer: str, cited: int = 0) -> bool:
-    """Did the model decline? An answer that cites sources is a (partial) answer, even if it
-    says the documents don't cover everything."""
+    """Did the model decline? It did if it opens with the "I don't know" sentence (any related
+    rules after it are extra context), or if it cites nothing and says the documents don't cover it.
+    An answer that cites sources without opening that way is a (partial) answer."""
+    if answer.lstrip().lower().startswith(IDK_ANSWER.lower().rstrip(".")):
+        return True
     return cited == 0 and bool(_IDK_PATTERNS.search(answer))
+
+
+def idk_context(answer: str) -> str:
+    """What a decline says after the "I don't know" sentence (related rules), or ""."""
+    text = answer.lstrip()
+    if not text.lower().startswith(IDK_ANSWER.lower().rstrip(".")):
+        return ""
+    return text[len(IDK_ANSWER.rstrip(".")):].lstrip(". \n")

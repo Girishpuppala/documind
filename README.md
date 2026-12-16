@@ -217,19 +217,25 @@ The live version runs two free Render web services (API and UI) and a free Neon 
 
 **1. Create the database.** Sign up at [neon.tech](https://neon.tech) and create a project. Copy its **connection string** (it starts with `postgresql://` and ends with `?sslmode=require...`) and treat it like a password.
 
-**2. Load your documents into Neon from your PC.** Add `OPENAI_API_KEY=...` to your `.env`, then run this in the `documind` folder, keeping the quotes around the connection string:
+**2. Copy your local database into Neon.** Your PC already has the whole manual embedded with OpenAI, so there's nothing to re-embed: this copies the passages and vectors straight across. With the stack running, open **PowerShell** in the `documind` folder and run this, pasting your Neon string between the double quotes:
 
-```cmd
-docker compose run --rm -e DATABASE_URL="<your Neon connection string>" -e EMBED_PROVIDER=openai -e EMBED_MODEL=text-embedding-3-small -e EMBED_DIM=1536 api python -m app.rag.ingest data/uscis
+```powershell
+docker compose exec -e NEON_URL="<your Neon connection string>" db sh -c 'pg_dump -U postgres --no-owner --no-privileges documind | sed -e "/transaction_timeout/d" -e "/^COMMENT ON EXTENSION/d" | psql "$NEON_URL" -v ON_ERROR_STOP=1 -q'
 ```
 
-OpenAI embeds in minutes rather than hours, at $0.02 per million tokens, so even the full 2,800-page manual costs a few cents. This fills only the Neon database; your local one isn't touched.
+It takes a minute or two (the `sed` part skips two lines Neon doesn't accept). Check it worked (the count should be 4792):
+
+```powershell
+docker compose exec -e NEON_URL="<your Neon connection string>" db sh -c 'psql "$NEON_URL" -c "select count(*) from chunks"'
+```
+
+Only what's in your local library is copied, so remove anything private (like a resume you uploaded to test) from the Library page first.
 
 **3. Push to GitHub:**
 
 ```cmd
 git add .
-git commit -m "Add tool calling, cost tracking, rate limiting and Render deploy"
+git commit -m "USCIS eval set, page-level retrieval scoring, eval results"
 git push
 ```
 

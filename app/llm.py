@@ -214,10 +214,18 @@ class AnthropicLLM(LLM):
     """Anthropic Messages API (Claude)."""
 
     name = "anthropic"
+    # Newer Claude models reject `temperature`. The first 400 for a model is remembered here,
+    # and from then on that model is called without it.
+    _no_temperature: set[str] = set()
+    _temperature_ok: set[str] = set()
 
     @property
     def configured(self) -> bool:
         return bool(self.s.anthropic_api_key)
+
+    @staticmethod
+    def _rejects_temperature(e: ProviderError, payload: dict) -> bool:
+        return "temperature" in payload and e.status_code == 400 and "temperature" in e.message.lower()
 
     @property
     def default_model(self) -> str:
@@ -245,13 +253,25 @@ class AnthropicLLM(LLM):
                    "max_tokens": req.max_tokens or self.s.anthropic_default_max_tokens}
         if system:
             p["system"] = system
-        if req.temperature is not None:
+        if req.temperature is not None and p["model"] not in self._no_temperature:
             p["temperature"] = min(req.temperature, 1.0)  # Claude's range is 0-1
         return p
 
+    async def send(self, payload: dict) -> dict:
+        """POST a Messages payload. If the model rejects `temperature`, drop it (here and for
+        every later call to that model) and try once more. Also used by the tool loop."""
+        try:
+            return await _post_json(self.client, self.name, self._url, payload, self._headers)
+        except ProviderError as e:
+            if not self._rejects_temperature(e, payload):
+                raise
+            self._no_temperature.add(payload["model"])
+            payload.pop("temperature")
+            return await _post_json(self.client, self.name, self._url, payload, self._headers)
+
     async def chat(self, req: ChatRequest) -> ChatResponse:
         self.ensure_configured()
-        data = await _post_json(self.client, self.name, self._url, self._payload(req, False), self._headers)
+        data = await self.send(self._payload(req, False))
         text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
         u = data.get("usage") or {}
         return ChatResponse(provider="anthropic", model=data.get("model", self.model_for(req)), content=text,
@@ -262,6 +282,16 @@ class AnthropicLLM(LLM):
         self.ensure_configured()
         payload = self._payload(req, True)
         finish, tin, tout = None, None, None
+        if "temperature" in payload and payload["model"] not in self._temperature_ok:
+            try:  # once per model: find out before streaming starts whether it takes temperature
+                await _post_json(self.client, self.name, self._url,
+                                 {**payload, "stream": False, "max_tokens": 1}, self._headers)
+                self._temperature_ok.add(payload["model"])
+            except ProviderError as e:
+                if not self._rejects_temperature(e, payload):
+                    raise
+                self._no_temperature.add(payload["model"])
+                payload.pop("temperature")
         async for line in self._stream_lines(self._url, payload, self._headers):
             if not line.startswith("data:"):
                 continue

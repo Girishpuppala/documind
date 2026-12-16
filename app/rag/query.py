@@ -74,7 +74,7 @@ async def rewrite_queries(llm: LLM, question: str, settings: Settings) -> tuple[
     """Ask a small, fast model for better search queries. Returns ([], empty usage, model)
     on any failure: search then simply runs on the original question."""
     model = settings.rewrite_models.get(llm.name) or llm.default_model
-    req = ChatRequest(provider=llm.name, model=model, temperature=0, max_tokens=150,
+    req = ChatRequest(provider=llm.name, model=model, temperature=0, max_tokens=1024,
                       messages=[Message(role="user", content=REWRITE_PROMPT.format(question=question))])
     try:
         resp = await llm.chat(req)

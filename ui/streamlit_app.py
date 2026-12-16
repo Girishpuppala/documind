@@ -240,6 +240,10 @@ def show_answer(entry: dict, key: str) -> None:
         if entry.get("idk"):
             st.html('<div class="notfound"><b>Not found in the documents</b>The documents don\'t cover this. '
                     'Try different wording (official terms often help), or ask a narrower question.</div>')
+            related = re.sub(r"^\s*I don'?t know based on the provided documents\.?\s*", "", entry.get("answer", ""),
+                             flags=re.I)
+            if related and related != entry.get("answer"):  # the model added related rules after declining
+                st.markdown(with_chips(related, len(entry["sources"]), key), unsafe_allow_html=True)
         else:
             st.markdown(with_chips(entry["answer"], len(entry["sources"]), key), unsafe_allow_html=True)
         if entry.get("truncated"):

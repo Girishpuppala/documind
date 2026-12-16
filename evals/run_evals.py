@@ -1,13 +1,14 @@
 """Measure how well DocuMind answers questions about your documents.
 
 Runs every question in eval_set.jsonl through the running API and reports:
-  - Retrieval hit rate@5: did an expected source appear in the top 5 sources?
+  - Retrieval hit rate@5: did an expected source (or page, ±1) appear in the top 5 sources?
   - Answer correctness: an LLM judge compares the answer with the expected answer.
   - "I don't know" accuracy: did it decline exactly when the documents can't answer?
   - Citation rate, median latency, average tokens and cost per question.
 
 Usage (with the API running on localhost:8000):
-    python evals/run_evals.py
+    python evals/run_evals.py                    # USCIS Policy Manual set (40 questions)
+    python evals/run_evals.py --set evals/eval_set.jsonl   # small sample-docs set
     python evals/run_evals.py --provider anthropic --judge-provider anthropic
     python evals/run_evals.py --compare          # reranking off vs on, side by side
     python evals/run_evals.py --limit 5          # quick smoke test
@@ -48,10 +49,12 @@ class Result:
     answerable: bool
     expected_answer: str
     expected_sources: list[str]
+    expected_pages: list[int]
     config: str
     answer: str = ""
     idk: bool = False
     sources: list[str] = field(default_factory=list)
+    pages: list[int | None] = field(default_factory=list)
     cited: list[str] = field(default_factory=list)
     hit_at_5: bool | None = None
     correct: bool | None = None
@@ -70,13 +73,14 @@ def load_set(path: Path) -> list[dict]:
         if missing:
             sys.exit(f"{path}: line {i} is missing {sorted(missing)}")
         it.setdefault("expected_sources", [])
+        it.setdefault("expected_pages", [])
     return items
 
 
 def judge(client: httpx.Client, api: str, provider: str | None, model: str | None,
           question: str, expected: str, answer: str) -> tuple[bool | None, str]:
     body = {"messages": [{"role": "user", "content": JUDGE_PROMPT.format(
-        question=question, expected=expected, answer=answer)}], "temperature": 0, "max_tokens": 200}
+        question=question, expected=expected, answer=answer)}], "temperature": 0, "max_tokens": 1024}
     if provider:
         body["provider"] = provider
     if model:
@@ -99,9 +103,24 @@ def judge(client: httpx.Client, api: str, provider: str | None, model: str | Non
     return None, f"unparseable judge output: {text[:200]}"
 
 
+def retrieval_hit(item: dict, top: list[dict]) -> bool:
+    """A top-5 source counts if it matches an expected file and, when pages are given,
+    lands within one page of an expected page (a passage can straddle a page break)."""
+    def file_ok(src: str) -> bool:
+        exp = item["expected_sources"]
+        return not exp or any(src == e or src.endswith("/" + e) or Path(src).name == e for e in exp)
+
+    def page_ok(page) -> bool:
+        exp = item["expected_pages"]
+        return not exp or (page is not None and any(abs(page - e) <= 1 for e in exp))
+
+    return any(file_ok(s["source"]) and page_ok(s.get("page")) for s in top)
+
+
 def run_one(client: httpx.Client, args, item: dict, config: str, rerank: bool) -> Result:
     res = Result(id=item["id"], question=item["question"], answerable=item["answerable"],
-                 expected_answer=item["expected_answer"], expected_sources=item["expected_sources"], config=config)
+                 expected_answer=item["expected_answer"], expected_sources=item["expected_sources"],
+                 expected_pages=item["expected_pages"], config=config)
     body = {"question": item["question"], "rerank": rerank, "top_k": 5}
     if args.provider:
         body["provider"] = args.provider
@@ -120,13 +139,14 @@ def run_one(client: httpx.Client, args, item: dict, config: str, rerank: bool) -
 
     res.answer, res.idk = data["answer"], data["idk"]
     res.sources = [s["source"] for s in data["sources"]]
+    res.pages = [s.get("page") for s in data["sources"]]
     res.cited = [s["source"] for s in data["citations"]]
     res.latency_ms = data["latency"]["total_ms"]
     res.input_tokens, res.output_tokens = data["usage"]["input_tokens"], data["usage"]["output_tokens"]
     res.cost_usd = data["usage"].get("cost_usd")
 
     if item["answerable"]:
-        res.hit_at_5 = any(src in res.sources[:5] for src in item["expected_sources"])
+        res.hit_at_5 = retrieval_hit(item, data["sources"][:5])
         if res.idk:
             res.correct, res.judge_reason = False, "said it didn't know"
         else:
@@ -195,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--judge-provider", choices=["anthropic", "openai", "ollama"],
                     help="judge provider (default: same as --provider)")
     ap.add_argument("--judge-model", help="judge model")
-    ap.add_argument("--set", type=Path, default=HERE / "eval_set.jsonl", help="eval set file")
+    ap.add_argument("--set", type=Path, default=HERE / "uscis_eval_set.jsonl", help="eval set file")
     ap.add_argument("--out", type=Path, default=HERE / "results.md", help="markdown report path")
     ap.add_argument("--compare", action="store_true", help="run with reranking off and on")
     ap.add_argument("--no-rerank", action="store_true", help="single run without reranking")
