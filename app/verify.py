@@ -33,13 +33,16 @@ Question: {question}
 Answer, split into numbered sentences:
 {sentences}
 
-1. For each sentence, decide whether the sources support it. A sentence is unsupported if it states a
-   fact (a number, date, deadline, condition, form or rule) that the sources don't contain, or that
-   contradicts them. Sentences that only introduce or connect other sentences are fine.
-2. List conditions, limits or exceptions that the sources state, that directly change the answer to
-   this question, and that the answer leaves out. Only list what a careful reader of the sources would
-   call essential for a correct answer, not extra detail. If the answer says the sources don't cover
-   the question but they do, list what the sources say.
+1. Unsupported: decide for each sentence whether the sources support it. A sentence is unsupported only
+   if it states a specific fact (a number, date, deadline, condition, form or rule) that the sources don't
+   contain, or that contradicts them. Paraphrases and fair summaries of the sources are supported.
+   Sentences that only introduce or connect other sentences are fine.
+2. Missing: list something only if, without it, the answer to THIS question is wrong or misleading. For
+   example: the answer states a rule but leaves out an exception or limit the sources attach to that same
+   rule; it presents one of several required conditions as if it were the only one; or it says the
+   sources don't cover the question when they do. Do NOT list background requirements the question
+   didn't ask about, related rules on other topics, procedures, or detail that would only make a correct
+   answer more complete. Most good answers have nothing missing.
 
 Reply with JSON only: {{"unsupported": [sentence numbers], "missing": ["one short sentence each"]}}"""
 
@@ -93,7 +96,7 @@ async def verify_answer(llm: LLM, question: str, hits: list[Hit], answer: str, s
         sources="\n\n---\n\n".join(source_block(i, h) for i, h in enumerate(hits, start=1)),
         question=question, sentences="\n".join(f"{i}. {s}" for i, s in enumerate(sentences, start=1)))
     try:
-        resp = await llm.chat(ChatRequest(provider=llm.name, model=model, temperature=0, max_tokens=1024,
+        resp = await llm.chat(ChatRequest(provider=llm.name, model=model, temperature=0, max_tokens=2048,  # room to think
                                           messages=[Message(role="user", content=prompt)]))
     except Exception as e:  # noqa: BLE001 - a failed check must not break the answer
         return Verification(checked=False, model=model, error=str(e)[:200],

@@ -1488,3 +1488,30 @@ def test_streamed_answers_get_checked_after_they_finish(env, router):
     done = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")][-1]
     assert done["type"] == "done" and done["verification"]["checked"] and done["verification"]["ok"]
     assert done["usage"]["cost_usd"] == round(SONNET_ANSWER + HAIKU_CHECK, 6)
+
+
+def test_auto_rewrites_the_question_with_claude_even_when_the_free_tier_is_busy(two_models, env, router):
+    """Found by the evals: with the rewrite on Groq, a busy free tier silently turned it off."""
+    env.setenv("QUERY_REWRITE", "true")
+    get_settings.cache_clear()
+    calls = fake_models(router, groq_status=429, checks=[{"unsupported": [], "missing": []}])
+    rewrites = []
+    original = router.routes[-1].side_effect
+
+    def anthropic(request):
+        body = json.loads(request.content)
+        if "search queries" in json.dumps(body).lower():
+            rewrites.append(body["model"])
+            return respx.MockResponse(200, json={"model": body["model"], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+                "content": [{"type": "text", "text": '{"queries": ["annual plan refund policy"]}'}]})
+        return original(request)
+
+    router.routes[-1].side_effect = anthropic
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        body = c.post("/ask", json={"question": "refund on annual plan?", "provider": "auto"}).json()
+    assert rewrites == ["claude-haiku-5-5"]  # the rewrite ran on Claude, not on the busy Groq
+    assert body["retrieval"]["search_queries"] == ["annual plan refund policy"]
+    assert calls["claude"] == 1 and body["provider"] == "anthropic"

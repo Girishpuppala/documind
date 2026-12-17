@@ -272,6 +272,22 @@ A passing answer shows "✓ Checked against its sources." The check costs about 
 
 The response says which happened (`route.escalated`, `route.why`), and the UI shows it in one line, for example "The free model (Groq) was tried first; its answer missed a condition the sources state, so Claude answered."
 
+**What the measurements showed** (40 USCIS questions, [evals/results.md](evals/results.md#self-check-and-the-auto-route)):
+
+| | Result |
+|---|---|
+| Claude Sonnet + self-check | **98% correct** (39/40), 6/6 "I don't know", 100% of answers checked, ~1.6¢ and 8.5 s each |
+| False alarms on correct Claude answers, first checker | 11 of 14 (79%): it called extra detail "missing" |
+| False alarms after tuning the checker | **2 of 23 (9%)** in the tuning set; 4 of 40 (10%) on the full set |
+| Wrong Groq answers the tuned checker caught | **5 of 6** |
+
+Two bugs turned up along the way, both found by measuring rather than by reading code:
+
+1. **The first checker was far too strict** and flagged most correct answers, which would have sent nearly every question to Claude and erased the savings. Spelling out what counts as "missing" (only what makes the answer to this question wrong) fixed it.
+2. **Auto's query rewrite ran on the free model.** When Groq's free tier was busy, the rewrite quietly failed, and Claude then answered from a weaker search: 77% correct instead of 97%. Auto now rewrites with Claude Haiku (about 0.01¢), and a test makes sure a busy free tier can't switch the rewrite off again.
+
+The full Auto run happened after Groq's *daily* free limit had been used up by earlier runs, so 34 of 40 questions went straight to Claude. That shows the fallback working, but not the savings, which need a fresh daily quota to measure.
+
 ## Evals in CI
 
 Two GitHub Actions workflows (`.github/workflows/`):

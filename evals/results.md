@@ -136,3 +136,28 @@ retrieved.
 | u38 | What GRE score do I need for a STEM master's program? | – | ✅ |
 | u39 | Who won the Super Bowl in 2024? | – | ✅ |
 | u40 | How much does it cost to rent an apartment near a USCIS field office? | – | ✅ |
+
+## Self-check and the Auto route
+
+Same 40 questions, December 17, 2026. Answers by Claude Sonnet 5.5 with the self-check (Claude Haiku 5.5) on,
+graded by the same Claude Haiku judge.
+
+| | Claude Sonnet + self-check |
+|---|---|
+| Overall correct (40) | 98% (39/40) |
+| Answer correctness (34 answerable) | 97% (33/34) |
+| Correctly said "I don't know" (6) | 100% (6/6) |
+| Retrieval hit rate@5 | 91% (31/34) |
+| Answers checked | 100% (40/40) |
+| Flagged by the check | 10% (4/40): u02, u04, u30, u33, all graded correct |
+| Median latency | 8.5 s |
+| Avg cost per question | $0.0156 |
+
+**Tuning the checker.** On 23 answers the judge graded correct, the first checker flagged 11 of the 14 it could
+check (and failed to finish 9 when its token limit ran out). The tuned checker flagged 2 of 23 and finished
+all of them. On 12 Groq answers with known grades, it flagged 5 of the 6 wrong ones.
+
+**Auto run.** Groq's daily free limit had been used up by earlier runs, so 34 of 40 questions went to Claude
+("the free model was busy"), and those scored 77%, below Claude's usual 97%. Cause: in Auto mode the query
+rewrite also ran on Groq, so a busy free tier silently disabled it. Fixed: Auto rewrites with Claude Haiku, with
+a regression test. The Auto savings need re-measuring on a fresh Groq quota.

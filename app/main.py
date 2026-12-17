@@ -365,6 +365,9 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         llm = pick_llm(request, req.provider, s)
     llm.ensure_configured()
     verify_on = checker.configured and (auto or (req.verify if req.verify is not None else s.verify_answers))
+    # Auto rewrites the question with the fallback (Claude Haiku): a busy free tier mustn't quietly turn
+    # the rewrite off and weaken the search for the model that ends up answering.
+    rewriter = fallback if auto else llm
     retriever: Retriever = request.app.state.retriever
     queries, rewrite_usage, rewrite_model = [], Usage(), None
     doc_ids = req.document_ids or None
@@ -381,9 +384,9 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         scope = "search"
         if s.query_rewrite and await retriever.has_chunks():  # nothing loaded: nothing to search for
             rw = trace.child("query-rewrite", "generation", input=req.question)
-            queries, rewrite_usage, rewrite_model = await rewrite_queries(llm, req.question, s)
+            queries, rewrite_usage, rewrite_model = await rewrite_queries(rewriter, req.question, s)
             rw.end(output=queries, model=rewrite_model,
-                   **usage_fields(with_cost(llm.name, rewrite_model, rewrite_usage, s)))
+                   **usage_fields(with_cost(rewriter.name, rewrite_model, rewrite_usage, s)))
         found = trace.child("retrieval", "retriever", input={"queries": [req.question, *queries]})
         hits = await retriever.search(req.question, req.top_k, req.mode, req.rerank, extra_queries=queries,
                                       document_ids=doc_ids, exclude_ids=hidden)
@@ -428,7 +431,7 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
             usage = with_cost(provider or llm.name, model, usage, s)
         answer_obs.end(output="[omitted: private upload]" if private else answer, model=model, **usage_fields(usage))
         if rewrite_model and rewrite_usage.input_tokens is not None:
-            extra = [with_cost(llm.name, rewrite_model, rewrite_usage, s), *extra]
+            extra = [with_cost(rewriter.name, rewrite_model, rewrite_usage, s), *extra]
         usage = add_usage(usage, *extra)
         valid, invalid = extract_citations(answer, len(sources))
         latency = Latency(retrieval_ms=round((t1 - t0) * 1000), generation_ms=round((t2 - t1) * 1000),
