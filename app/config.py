@@ -79,6 +79,25 @@ class Settings(BaseSettings):
 
     max_upload_mb: int = 25
     uploads_enabled: bool = True  # turn off on a public deployment so strangers can't add documents
+    # Private uploads for a public deployment: each visitor's files are visible, searchable and
+    # deletable only in their own browser session, are size-limited, and expire. The shared
+    # library (everything ingested from the command line) can't be changed by visitors.
+    uploads_private: bool = False
+    private_upload_max_mb: int = 5
+    private_upload_max_chunks: int = 100  # about 60 pages: checked before any embedding is paid for
+    private_uploads_per_session: int = 3
+    private_upload_ttl_hours: float = 6
+
+    # Web search fallback (Claude's web search tool): when the documents don't answer, the person
+    # can ask DocuMind to search official U.S. government websites instead. Needs ANTHROPIC_API_KEY.
+    web_search: bool = True
+    web_search_model: str | None = None  # default: the Claude default model
+    web_search_max_uses: int = 2  # searches per question
+    web_search_max_tokens: int = 1200
+    web_search_price: float = 0.01  # USD per search ($10 per 1,000), on top of tokens
+    web_search_per_day: int = 0  # all visitors together (0 = no extra cap); a public site should set one
+    web_search_domains: list[str] = ["uscis.gov", "state.gov", "dhs.gov", "ice.gov", "cbp.gov", "dol.gov",
+                                     "justice.gov", "federalregister.gov", "ecfr.gov", "usa.gov"]
 
     # Langfuse tracing: off unless both keys are set. Use the URL of the region your Langfuse
     # account is in: US https://us.cloud.langfuse.com, EU https://cloud.langfuse.com, or your own.

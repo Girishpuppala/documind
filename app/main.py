@@ -6,8 +6,10 @@ POST /search     see what retrieval finds (no LLM call)
 GET/POST/DELETE  /documents  manage the document set
 """
 
+import asyncio
 import json
 import logging
+import re
 import secrets
 import sys
 import time
@@ -16,7 +18,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 import httpx
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -27,10 +29,11 @@ from app.db import init_db
 from app.llm import LLM, ChatRequest, ChatResponse, Embedder, ProviderError, StreamChunk, Usage, build_llms
 from app.rag.answer import IDK_ANSWER, build_messages, extract_citations, is_idk, normalize_citations
 from app.tracing import Observation, Tracer, usage_fields
+from app.web import web_answer
 from app.rag.ingest import SUPPORTED, ingest_bytes
 from app.rag.rerank import build_reranker
 from app.rag.query import rewrite_queries
-from app.rag.retrieve import Hit, Mode, Retriever
+from app.rag.retrieve import Hit, Mode, Retriever, display_source, private_source
 from app.ratelimit import RateLimiter
 from app.tools import ToolCall, chat_with_tools
 
@@ -55,12 +58,16 @@ async def lifespan(app: FastAPI):
         app.state.retriever = Retriever(pool, embedder, build_reranker(client, s), s)
         app.state.limiter = RateLimiter(s.rate_limit_per_minute, s.rate_limit_per_day, s.rate_limit_global_per_day)
         app.state.tracer = Tracer(s)
+        app.state.web_limiter = RateLimiter(0, 0, s.web_search_per_day)
+        cleaner = asyncio.create_task(delete_expired_loop(pool)) if s.uploads_private else None
         logger.info("ready: providers=%s embed=%s/%s rerank=%s",
                     [n for n, p in app.state.llms.items() if p.configured], s.embed_provider, s.embed_model,
                     s.rerank_provider)
         try:
             yield
         finally:
+            if cleaner:
+                cleaner.cancel()
             app.state.tracer.shutdown()
             await pool.close()
 
@@ -89,6 +96,46 @@ def rate_limit(request: Request) -> None:
         retry_after, reason = blocked
         raise HTTPException(429, f"{reason} Try again in {retry_after} seconds.",
                             headers={"Retry-After": str(retry_after)})
+
+
+async def delete_expired(pool) -> int:
+    """Delete private uploads whose time is up (their chunks go with them)."""
+    async with pool.connection() as conn:
+        cur = await conn.execute("DELETE FROM documents WHERE expires_at IS NOT NULL AND expires_at < now()")
+    if cur.rowcount:
+        logger.info("deleted %d expired private upload(s)", cur.rowcount)
+    return cur.rowcount
+
+
+async def delete_expired_loop(pool, every_seconds: int = 600) -> None:
+    while True:
+        try:
+            await delete_expired(pool)
+        except Exception as e:  # noqa: BLE001 - keep cleaning on the next round
+            logger.warning("cleaning up expired uploads failed: %s", e)
+        await asyncio.sleep(every_seconds)
+
+
+_SESSION = re.compile(r"[A-Za-z0-9_-]{16,128}")
+
+
+def visitor_session(x_documind_session: str | None = Header(None)) -> str | None:
+    """The visitor's private-session id (sent by the UI as X-DocuMind-Session): a random token
+    that only their browser session knows. Anything else is ignored."""
+    return x_documind_session if x_documind_session and _SESSION.fullmatch(x_documind_session) else None
+
+
+async def access(request: Request, session: str | None, document_ids: list[int] | None) -> list[int]:
+    """Which documents this visitor may not search (other people's private uploads), after
+    checking that any documents they asked about are ones they can see."""
+    async with request.app.state.pool.connection() as conn:
+        rows = await (await conn.execute(
+            "SELECT id FROM documents WHERE owner IS NOT NULL AND owner IS DISTINCT FROM %s "
+            "OR (expires_at IS NOT NULL AND expires_at < now())", (session,))).fetchall()
+    hidden = [r[0] for r in rows]
+    if document_ids and set(document_ids) & set(hidden):
+        raise HTTPException(404, "document not found")
+    return hidden
 
 
 def require_uploads(s: Settings = Depends(get_settings)) -> None:
@@ -124,9 +171,20 @@ async def start_stream(gen: AsyncIterator[StreamChunk]) -> tuple[StreamChunk, As
 
 @app.get("/health")
 async def health(request: Request) -> dict:
+    s = get_settings()
+    web = s.web_search and request.app.state.llms["anthropic"].configured
     async with request.app.state.pool.connection() as conn:
-        chunks = (await (await conn.execute("SELECT count(*) FROM chunks")).fetchone())[0]
-    return {"status": "ok", "chunks": chunks, "uploads_enabled": get_settings().uploads_enabled}
+        # With private uploads, count only the shared library: visitors' files are nobody else's business
+        sql = ("SELECT count(*) FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.owner IS NULL"
+               if s.uploads_private else "SELECT count(*) FROM chunks")
+        chunks = (await (await conn.execute(sql)).fetchone())[0]
+    info = {"status": "ok", "chunks": chunks, "uploads_enabled": s.uploads_enabled, "uploads_private": s.uploads_private,
+            "web_search": web}
+    if s.uploads_private:
+        info["private_uploads"] = {"max_mb": s.private_upload_max_mb, "max_files": s.private_uploads_per_session,
+                                   "max_pages": s.private_upload_max_chunks * 3 // 5,
+                                   "ttl_hours": s.private_upload_ttl_hours}
+    return info
 
 
 class ProviderInfo(BaseModel):
@@ -223,9 +281,10 @@ class SearchRequest(BaseModel):
 
 
 @app.post("/search", response_model=list[Source], dependencies=[Depends(require_api_key), Depends(rate_limit)])
-async def search(req: SearchRequest, request: Request):
+async def search(req: SearchRequest, request: Request, session: str | None = Depends(visitor_session)):
+    hidden = await access(request, session, req.document_ids)
     hits = await request.app.state.retriever.search(req.query, req.top_k, req.mode, req.rerank,
-                                                     document_ids=req.document_ids or None)
+                                                     document_ids=req.document_ids or None, exclude_ids=hidden)
     return to_sources(hits)
 
 
@@ -271,13 +330,15 @@ class AskResponse(BaseModel):
 
 @app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_api_key), Depends(rate_limit)],
           responses={200: {"content": {"text/event-stream": {}}, "description": "JSON, or SSE when stream=true"}})
-async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_settings)):
+async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_settings),
+              session: str | None = Depends(visitor_session)):
     t0 = time.perf_counter()
     llm = pick_llm(request, req.provider, s)
     llm.ensure_configured()
     retriever: Retriever = request.app.state.retriever
     queries, rewrite_usage, rewrite_model = [], Usage(), None
     doc_ids = req.document_ids or None
+    hidden = await access(request, session, doc_ids)  # other visitors' private uploads
     trace = request.app.state.tracer.trace(
         "ask", input={"question": req.question, "document_ids": doc_ids},
         metadata={"provider": llm.name, "mode": req.mode, "rerank": req.rerank, "stream": req.stream})
@@ -294,9 +355,12 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
                    **usage_fields(with_cost(llm.name, rewrite_model, rewrite_usage, s)))
         found = trace.child("retrieval", "retriever", input={"queries": [req.question, *queries]})
         hits = await retriever.search(req.question, req.top_k, req.mode, req.rerank, extra_queries=queries,
-                                      document_ids=doc_ids)
-        found.end(output=[{"page": h.page, "section": h.section, "source": h.source} for h in hits])
+                                      document_ids=doc_ids, exclude_ids=hidden)
+        found.end(output=[{"page": h.page, "section": h.section, "source": h.source} if not h.private
+                          else {"private_upload": True} for h in hits])
     t1 = time.perf_counter()
+    # A visitor's own (private) file: keep its text, and answers drawn from it, out of traces
+    private = any(h.private for h in hits)
     sources = to_sources(hits)
     retrieval_info = {"mode": req.mode, "reranker": retriever.reranker.name if req.rerank else "none",
                       "top_k": req.top_k or s.top_k, "search_queries": queries, "scope": scope,
@@ -312,7 +376,8 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
 
     def start_answer() -> None:
         nonlocal answer_obs
-        answer_obs = trace.child("answer", "generation", input=[m.model_dump() for m in chat_req.messages],
+        prompt = "[omitted: private upload]" if private else [m.model_dump() for m in chat_req.messages]
+        answer_obs = trace.child("answer", "generation", input=prompt,
                                  model=req.model or llm.default_model,
                                  model_parameters={"max_tokens": chat_req.max_tokens})
 
@@ -325,7 +390,7 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         # No sources means no answer call, so only the query rewrite (if any) was spent.
         usage = with_cost(llm.name, model, usage, s) if sources else Usage(input_tokens=0, output_tokens=0,
                                                                            cost_usd=0.0)
-        answer_obs.end(output=answer, model=model, **usage_fields(usage))
+        answer_obs.end(output="[omitted: private upload]" if private else answer, model=model, **usage_fields(usage))
         if rewrite_model and rewrite_usage.input_tokens is not None:
             extra = with_cost(llm.name, rewrite_model, rewrite_usage, s)
             usage = Usage(input_tokens=(usage.input_tokens or 0) + (extra.input_tokens or 0),
@@ -339,7 +404,7 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
                     "latency_ms=%s", llm.name, model, len(sources), valid, usage.input_tokens,
                     usage.output_tokens, usage.cost_usd, latency.total_ms)
         idk = is_idk(answer, len(valid)) or not sources
-        trace.end(output={"answer": answer, "idk": idk, "cited_pages": [sources[n - 1].page for n in valid]},
+        trace.end(output={"answer": "[omitted: private upload]" if private else answer, "idk": idk, "cited_pages": [sources[n - 1].page for n in valid]},
                   metadata={"cost_usd": usage.cost_usd, "input_tokens": usage.input_tokens,
                             "output_tokens": usage.output_tokens, "latency_ms": latency.model_dump(),
                             "scope": scope, "truncated": finish_reason in ("max_tokens", "length")})
@@ -407,6 +472,63 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
 
 
 # ---------------------------------------------------------------------------
+# /ask/web: the web search fallback
+# ---------------------------------------------------------------------------
+
+
+class WebAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+
+
+class WebSourceOut(BaseModel):
+    number: int
+    url: str
+    title: str
+    page_age: str | None = None
+
+
+class WebAskResponse(BaseModel):
+    answer: str = Field(description="From official websites, with [n] markers for the sources")
+    found: bool = Field(description="False when official websites didn't answer it either")
+    sources: list[WebSourceOut]
+    searches: int
+    queries: list[str]
+    model: str
+    usage: Usage
+    latency_ms: int
+
+
+@app.post("/ask/web", response_model=WebAskResponse, dependencies=[Depends(require_api_key), Depends(rate_limit)])
+async def ask_web(req: WebAskRequest, request: Request, s: Settings = Depends(get_settings)):
+    """Search official U.S. government websites for a question the documents didn't answer.
+    Separate from /ask on purpose: web answers are never mixed into document answers."""
+    llm = request.app.state.llms["anthropic"]
+    if not s.web_search or not llm.configured:
+        raise HTTPException(503, "Web search is not available on this server (it needs Claude).")
+    blocked = request.app.state.web_limiter.hit("all")
+    if blocked:
+        retry_after, _ = blocked
+        raise HTTPException(429, "Today's web searches are used up. Try again tomorrow.",
+                            headers={"Retry-After": str(retry_after)})
+    t0 = time.perf_counter()
+    trace = request.app.state.tracer.trace("ask-web", input={"question": req.question})
+    gen = trace.child("web-search", "generation", input=req.question, model=s.web_search_model or llm.default_model)
+    try:
+        r = await web_answer(llm, req.question, s)
+    except ProviderError as e:
+        gen.fail(e.message)
+        trace.fail(f"{e.provider}: {e.message}")
+        raise
+    gen.end(output=r.answer, model=r.model, metadata={"searches": r.searches, "queries": r.queries,
+                                                    "errors": r.errors}, **usage_fields(r.usage))
+    trace.end(output={"answer": r.answer, "found": r.found, "sources": [x.url for x in r.sources]},
+              metadata={"cost_usd": r.usage.cost_usd, "searches": r.searches})
+    return WebAskResponse(answer=r.answer, found=r.found, sources=[WebSourceOut(**vars(x)) for x in r.sources],
+                          searches=r.searches, queries=r.queries, model=r.model, usage=r.usage,
+                          latency_ms=round((time.perf_counter() - t0) * 1000))
+
+
+# ---------------------------------------------------------------------------
 # /documents
 # ---------------------------------------------------------------------------
 
@@ -417,14 +539,20 @@ class DocumentInfo(BaseModel):
     title: str
     chunks: int
     created_at: str
+    private: bool = Field(False, description="Your private upload (only you can see it)")
+    expires_at: str | None = Field(None, description="When a private upload is deleted")
 
 
 @app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(require_api_key)])
-async def list_documents(request: Request):
+async def list_documents(request: Request, session: str | None = Depends(visitor_session)):
+    """The shared library plus your own private uploads (never anyone else's)."""
     async with request.app.state.pool.connection() as conn:
         rows = await (await conn.execute(
-            "SELECT id, source, title, chunk_count, created_at FROM documents ORDER BY source")).fetchall()
-    return [DocumentInfo(id=r[0], source=r[1], title=r[2], chunks=r[3], created_at=r[4].isoformat()) for r in rows]
+            "SELECT id, source, title, chunk_count, created_at, owner IS NOT NULL, expires_at FROM documents "
+            "WHERE (owner IS NULL OR owner = %s) AND (expires_at IS NULL OR expires_at > now()) "
+            "ORDER BY owner IS NULL, source", (session,))).fetchall()
+    return [DocumentInfo(id=r[0], source=display_source(r[1]), title=r[2], chunks=r[3], created_at=r[4].isoformat(),
+                         private=r[5], expires_at=r[6].isoformat() if r[6] else None) for r in rows]
 
 
 class UploadResult(BaseModel):
@@ -438,16 +566,38 @@ class UploadResult(BaseModel):
 @app.post("/documents", response_model=list[UploadResult],
           dependencies=[Depends(require_api_key), Depends(require_uploads), Depends(rate_limit)])
 async def upload_documents(request: Request, files: list[UploadFile] = File(...),
-                           s: Settings = Depends(get_settings)):
+                           s: Settings = Depends(get_settings), session: str | None = Depends(visitor_session)):
     results: list[UploadResult] = []
+    pool = request.app.state.pool
+    private = s.uploads_private
+    max_mb = min(s.max_upload_mb, s.private_upload_max_mb) if private else s.max_upload_mb
+    slots = None  # how many more private files this visitor may add
+    if private:
+        if not session:
+            raise HTTPException(400, "Private uploads need a session: upload from the DocuMind app.")
+        await delete_expired(pool)
+        async with pool.connection() as conn:
+            have = (await (await conn.execute("SELECT count(*) FROM documents WHERE owner = %s",
+                                              (session,))).fetchone())[0]
+        slots = s.private_uploads_per_session - have
     for f in files:
-        name = f.filename or "upload.txt"
-        data = await f.read(s.max_upload_mb * 1024 * 1024 + 1)
-        if len(data) > s.max_upload_mb * 1024 * 1024:
-            results.append(UploadResult(file=name, status="failed", error=f"larger than {s.max_upload_mb} MB"))
+        name = (f.filename or "upload.txt").replace("\\", "/").rsplit("/", 1)[-1][:200]
+        if slots is not None and slots <= 0:
+            results.append(UploadResult(file=name, status="failed", error=(
+                f"you can have {s.private_uploads_per_session} documents at a time: remove one first")))
+            continue
+        data = await f.read(max_mb * 1024 * 1024 + 1)
+        if len(data) > max_mb * 1024 * 1024:
+            results.append(UploadResult(file=name, status="failed", error=f"larger than {max_mb} MB"))
             continue
         try:
-            r = await ingest_bytes(request.app.state.pool, request.app.state.embedder, s, name, data)
+            if private:
+                r = await ingest_bytes(pool, request.app.state.embedder, s, name, data,
+                                       source=private_source(session, name), owner=session,
+                                       ttl_hours=s.private_upload_ttl_hours, max_chunks=s.private_upload_max_chunks)
+                slots -= r.status == "added"
+            else:
+                r = await ingest_bytes(pool, request.app.state.embedder, s, name, data)
             results.append(UploadResult(file=name, status=r.status, document_id=r.document_id, chunks=r.chunks))
         except ProviderError:
             raise  # embedding service down: a clear HTTP error beats a per-file failure
@@ -460,9 +610,14 @@ async def upload_documents(request: Request, files: list[UploadFile] = File(...)
 
 
 @app.delete("/documents/{document_id}", dependencies=[Depends(require_api_key), Depends(require_uploads)])
-async def delete_document(document_id: int, request: Request) -> dict:
+async def delete_document(document_id: int, request: Request, s: Settings = Depends(get_settings),
+                          session: str | None = Depends(visitor_session)) -> dict:
     async with request.app.state.pool.connection() as conn:
-        cur = await conn.execute("DELETE FROM documents WHERE id = %s", (document_id,))
+        if s.uploads_private:  # visitors can delete only their own uploads, never the shared library
+            cur = await conn.execute("DELETE FROM documents WHERE id = %s AND owner = %s AND owner IS NOT NULL",
+                                     (document_id, session))
+        else:
+            cur = await conn.execute("DELETE FROM documents WHERE id = %s", (document_id,))
     if cur.rowcount == 0:
         raise HTTPException(404, "document not found")
     return {"deleted": document_id}

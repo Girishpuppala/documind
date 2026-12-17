@@ -39,13 +39,23 @@ services:
         value: "1536"
       - key: RERANK_PROVIDER       # the free plan has 512 MB RAM: skip the local reranker model
         value: none
-      - key: UPLOADS_ENABLED       # strangers can't add or delete documents
-        value: "false"
+      - key: UPLOADS_ENABLED       # visitors can upload their own files...
+        value: "true"
+      - key: UPLOADS_PRIVATE       # ...privately: only they see them, nobody can touch the manual
+        value: "true"
+      - key: PRIVATE_UPLOAD_MAX_MB
+        value: "5"
+      - key: PRIVATE_UPLOADS_PER_SESSION
+        value: "3"
+      - key: PRIVATE_UPLOAD_TTL_HOURS
+        value: "6"
       # Every question costs money: limits per visitor and for everyone together
       - key: RATE_LIMIT_PER_MINUTE
         value: "5"
       - key: RATE_LIMIT_PER_DAY
         value: "30"
+      - key: WEB_SEARCH_PER_DAY    # web search fallback: at most this many per day for everyone (~3¢ each)
+        value: "50"
       - key: RATE_LIMIT_GLOBAL_PER_DAY
         value: "300"
 
@@ -58,6 +68,8 @@ services:
     envVars:
       - key: SERVICE
         value: ui
+      - key: STREAMLIT_SERVER_MAX_UPLOAD_SIZE   # MB: matches PRIVATE_UPLOAD_MAX_MB on the API
+        value: "5"
       - key: API_HOST              # the API's public address, filled in by Render
         fromService:
           type: web

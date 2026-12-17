@@ -32,6 +32,21 @@ class Hit:
     ranks: dict[str, int] = field(default_factory=dict)  # position in each result list
     context_before: str = ""  # end of the previous passage in the same section
     context_after: str = ""  # start of the next passage in the same section
+    private: bool = False  # from a visitor's private upload
+
+
+PRIVATE_PREFIX = "private:"
+
+
+def private_source(owner: str, name: str) -> str:
+    """How a private upload's name is stored: unique per visitor, so two visitors' "resume.pdf"
+    never collide."""
+    return f"{PRIVATE_PREFIX}{owner}:{name}"
+
+
+def display_source(source: str) -> str:
+    """The file name a person uploaded, without the private-upload prefix."""
+    return source.split(":", 2)[2] if source.startswith(PRIVATE_PREFIX) and source.count(":") >= 2 else source
 
 
 def query_tokens(text: str) -> list[str]:
@@ -91,7 +106,8 @@ class Retriever:
         self._df_total = -1
 
     async def vector_search(self, query: str, limit: int, vec: list[float] | None = None,
-                            document_ids: list[int] | None = None) -> list[tuple[int, float]]:
+                            document_ids: list[int] | None = None,
+                            exclude_ids: list[int] | None = None) -> list[tuple[int, float]]:
         if vec is None:
             [vec] = await self.embedder.embed([query], kind="query")
         qvec = np.asarray(vec, dtype=np.float32)
@@ -103,6 +119,11 @@ class Retriever:
                 rows = await (await conn.execute(
                     "SELECT id, 1 - (embedding <=> %s) AS similarity FROM chunks WHERE document_id = ANY(%s) "
                     "ORDER BY (embedding <=> %s) + 0 LIMIT %s", (qvec, document_ids, qvec, limit))).fetchall()
+            elif exclude_ids:  # other visitors' private uploads are never searched
+                rows = await (await conn.execute(
+                    "SELECT id, 1 - (embedding <=> %s) AS similarity FROM chunks "
+                    "WHERE NOT (document_id = ANY(%s)) ORDER BY embedding <=> %s LIMIT %s",
+                    (qvec, exclude_ids, qvec, limit))).fetchall()
             else:
                 rows = await (await conn.execute(
                     "SELECT id, 1 - (embedding <=> %s) AS similarity FROM chunks "
@@ -122,8 +143,8 @@ class Retriever:
             self._df, self._df_total = dict(rows), total
         return total, self._df
 
-    async def keyword_search(self, query: str, limit: int,
-                             document_ids: list[int] | None = None) -> list[tuple[int, float]]:
+    async def keyword_search(self, query: str, limit: int, document_ids: list[int] | None = None,
+                             exclude_ids: list[int] | None = None) -> list[tuple[int, float]]:
         """BM25-style keyword search. Postgres' own ranking treats every word alike, so "visa"
         (in thousands of chunks) would count as much as "H-1B" (in a few). Here each word's
         match score is weighted by its inverse document frequency, as in BM25: rare, specific
@@ -144,7 +165,10 @@ class Retriever:
             score = " + ".join("ts_rank_cd(tsv, %s::tsquery, 1) * %s" for _ in terms)
             params: list = [x for pair in zip(terms, weights) for x in pair]
             scope = " AND document_id = ANY(%s)" if document_ids else ""
-            scope_params = [document_ids] if document_ids else []
+            scope_params: list = [document_ids] if document_ids else []
+            if exclude_ids and not document_ids:
+                scope += " AND NOT (document_id = ANY(%s))"
+                scope_params.append(exclude_ids)
             rows = await (await conn.execute(
                 f"SELECT id, {score} AS score FROM chunks WHERE tsv @@ %s::tsquery{scope} "
                 f"ORDER BY score DESC, id LIMIT %s", (*params, " | ".join(terms), *scope_params, limit))).fetchall()
@@ -155,9 +179,11 @@ class Retriever:
             return {}
         async with self.pool.connection() as conn:
             rows = await (await conn.execute(
-                "SELECT c.id, c.document_id, d.source, d.title, c.page, c.text, c.section, c.chunk_index "
-                "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ANY(%s)", (ids,))).fetchall()
-        return {r[0]: Hit(*r) for r in rows}
+                "SELECT c.id, c.document_id, d.source, d.title, c.page, c.text, c.section, c.chunk_index, "
+                "d.owner IS NOT NULL FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ANY(%s)",
+                (ids,))).fetchall()
+        return {r[0]: Hit(chunk_id=r[0], document_id=r[1], source=display_source(r[2]), title=r[3], page=r[4],
+                          text=r[5], section=r[6], chunk_index=r[7], private=r[8]) for r in rows}
 
     async def document_overview(self, document_ids: list[int], question: str) -> tuple[list[Hit], str] | None:
         """For questions about specific documents. A small document is returned whole; a broad
@@ -182,7 +208,7 @@ class Retriever:
 
     async def search(self, query: str, top_k: int | None = None, mode: Mode = "hybrid",
                      rerank: bool = True, extra_queries: list[str] | None = None,
-                     document_ids: list[int] | None = None) -> list[Hit]:
+                     document_ids: list[int] | None = None, exclude_ids: list[int] | None = None) -> list[Hit]:
         """Search for `query` (plus any rewritten `extra_queries`), fuse every result list with
         RRF, rerank against the original question, and add neighboring context."""
         top_k = top_k or self.s.top_k
@@ -192,10 +218,12 @@ class Retriever:
         if mode in ("hybrid", "vector"):
             vecs = await self.embedder.embed(queries, kind="query")  # one call for all queries
             for i, (q, v) in enumerate(zip(queries, vecs)):
-                results["vector" if i == 0 else f"vector_{i + 1}"] = await self.vector_search(q, n, v, document_ids)
+                results["vector" if i == 0 else f"vector_{i + 1}"] = await self.vector_search(
+                    q, n, v, document_ids, exclude_ids)
         if mode in ("hybrid", "keyword"):
             for i, q in enumerate(queries):
-                results["keyword" if i == 0 else f"keyword_{i + 1}"] = await self.keyword_search(q, n, document_ids)
+                results["keyword" if i == 0 else f"keyword_{i + 1}"] = await self.keyword_search(
+                    q, n, document_ids, exclude_ids)
         query = queries[0]
 
         fused = reciprocal_rank_fusion({name: [cid for cid, _ in r] for name, r in results.items()}, self.s.rrf_k)

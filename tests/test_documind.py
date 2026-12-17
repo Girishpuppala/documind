@@ -684,7 +684,32 @@ def test_old_database_is_upgraded_in_place(env, router):
         hits = c.post("/search", json={"query": "legacy refunds", "mode": "keyword"}).json()
         assert hits[0]["text"] == "Legacy refunds take thirty days" and hits[0]["section"] is None
     with psycopg.connect(TEST_DB) as conn:
-        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "2"
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "3"
+        assert conn.execute("SELECT owner, expires_at FROM documents").fetchone() == (None, None)
+
+
+def test_version_2_database_gains_private_uploads_and_keeps_data(env, router):
+    """Like the live Neon database: version 2, with data. Only the version 3 step runs."""
+    from app.db import schema_sql
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
+        conn.execute(schema_sql(DIM).replace("""    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    owner TEXT,                       -- NULL: the shared library. Otherwise a visitor's private upload
+    expires_at TIMESTAMPTZ            -- private uploads are deleted after this""",
+                                              "    created_at TIMESTAMPTZ NOT NULL DEFAULT now()"))
+        conn.execute(f"""
+            INSERT INTO meta VALUES ('embed_model', 'fake-embed'), ('embed_dim', '{DIM}'), ('schema_version', '2');
+            INSERT INTO documents (source, title, content_hash, chunk_count) VALUES ('manual.pdf', 'Manual', 'h', 1);
+            INSERT INTO chunks (document_id, chunk_index, page, section, text, embedding)
+                VALUES (1, 0, 3, 'Volume 1', 'Refunds take thirty days', '[{",".join(["0.1"] * DIM)}]');""")
+        ctid_before = conn.execute("SELECT ctid FROM chunks").fetchone()[0]
+    from app.main import app
+    with TestClient(app) as c:
+        hits = c.post("/search", json={"query": "refunds", "mode": "keyword"}).json()
+        assert hits[0]["section"] == "Volume 1" and hits[0]["page"] == 3
+    with psycopg.connect(TEST_DB) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "3"
+        # the version 2 step (which rebuilds the keyword column) didn't run again: rows weren't rewritten
+        assert conn.execute("SELECT ctid FROM chunks").fetchone()[0] == ctid_before
 
 
 # ---- query understanding ---------------------------------------------------------
@@ -1018,3 +1043,212 @@ def test_groq_tools_and_busy_free_tier(env, router):
         r = c.post("/chat", json={"provider": "groq", "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 429 and r.headers["Retry-After"] == "30"
     assert "try again in a minute" in r.json()["error"]["message"]
+
+
+# ---- private uploads -----------------------------------------------------------
+
+ALICE = {"X-DocuMind-Session": "alice-" + "a" * 26}
+BOB = {"X-DocuMind-Session": "bob-" + "b" * 28}
+SECRET = "Zanzibarquokka salary letter: my salary is 91,000 dollars a year."
+
+
+@pytest.fixture
+def private_client(env, router):
+    """A public deployment: the sample docs are the shared library, visitors upload privately."""
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)  # ingested by the owner, before private mode: the shared library
+    env.setenv("UPLOADS_PRIVATE", "true")
+    get_settings.cache_clear()
+    with TestClient(app) as c:
+        yield c
+
+
+def upload_private(c, headers, name="notes.md", text=SECRET):
+    return c.post("/documents", headers=headers, files=[("files", (name, text.encode()))])
+
+
+def test_private_uploads_are_invisible_to_other_visitors(private_client, router):
+    c = private_client
+    r = upload_private(c, ALICE)
+    assert r.status_code == 200 and r.json()[0]["status"] == "added", r.text
+    alice_doc = r.json()[0]["document_id"]
+    shared = {d["id"] for d in c.get("/documents").json()}  # no session: the shared library only
+    assert alice_doc not in shared and len(shared) == 6
+
+    mine = [d for d in c.get("/documents", headers=ALICE).json() if d["private"]]
+    assert [(d["id"], d["source"]) for d in mine] == [(alice_doc, "notes.md")] and mine[0]["expires_at"]
+    assert not any(d["private"] for d in c.get("/documents", headers=BOB).json())
+    health = c.get("/health").json()
+    assert health["uploads_private"] and health["private_uploads"]["max_files"] == 3
+    shared_chunks = sum(d["chunks"] for d in c.get("/documents").json())
+    assert health["chunks"] == shared_chunks  # Alice's upload isn't counted for everyone to see
+
+    # Search: Alice finds her own text, Bob (or anyone without a session) never does
+    hit = c.post("/search", headers=ALICE, json={"query": "zanzibarquokka salary", "mode": "keyword"}).json()
+    assert hit and hit[0]["source"] == "notes.md"  # shown without the private prefix
+    for who in (BOB, {}):
+        found = c.post("/search", headers=who, json={"query": "zanzibarquokka salary", "mode": "keyword"}).json()
+        assert all("Zanzibarquokka" not in h["text"] for h in found)
+        vec = c.post("/search", headers=who, json={"query": SECRET, "mode": "vector", "top_k": 20}).json()
+        assert all(h["document_id"] != alice_doc for h in vec)
+
+    # Asking about Alice's document, or deleting it, is "not found" for Bob
+    mock_chat(router, "Your salary is 91,000 dollars [1].")
+    assert c.post("/ask", headers=BOB, json={"question": "salary?", "document_ids": [alice_doc]}).status_code == 404
+    assert c.post("/search", headers=BOB, json={"query": "salary", "document_ids": [alice_doc]}).status_code == 404
+    assert c.delete(f"/documents/{alice_doc}", headers=BOB).status_code == 404
+    body = c.post("/ask", headers=ALICE, json={"question": "what is my salary?", "document_ids": [alice_doc]}).json()
+    assert body["citations"][0]["source"] == "notes.md"
+
+    # Nobody can delete the shared library; Alice can delete her own file
+    assert c.delete(f"/documents/{min(shared)}", headers=ALICE).status_code == 404
+    assert c.delete(f"/documents/{alice_doc}", headers=ALICE).status_code == 200
+    assert not any(d["private"] for d in c.get("/documents", headers=ALICE).json())
+
+
+def test_same_file_name_from_two_visitors_doesnt_collide(private_client):
+    a = upload_private(private_client, ALICE, "resume.pdf.md", "Alice resume: Python developer.").json()[0]
+    b = upload_private(private_client, BOB, "resume.pdf.md", "Bob resume: Java developer.").json()[0]
+    assert a["status"] == b["status"] == "added" and a["document_id"] != b["document_id"]
+    names = [d["source"] for d in private_client.get("/documents", headers=ALICE).json() if d["private"]]
+    assert names == ["resume.pdf.md"]
+
+
+def test_private_upload_limits(env, router, private_client):
+    c = private_client
+    assert upload_private(c, {}).status_code == 400  # no session: can't upload privately
+    assert upload_private(c, {"X-DocuMind-Session": "short"}).status_code == 400  # not a valid session token
+    env.setenv("PRIVATE_UPLOADS_PER_SESSION", "1")
+    env.setenv("PRIVATE_UPLOAD_MAX_CHUNKS", "2")
+    env.setenv("PRIVATE_UPLOAD_MAX_MB", "1")
+    get_settings.cache_clear()
+    embed_calls = router.routes[0].call_count
+    long_text = "\n\n".join(f"Section {i}. " + "word " * 300 for i in range(10))
+    r = upload_private(c, ALICE, "long.md", long_text)
+    assert r.status_code == 400 and "too long" in r.json()["detail"]["results"][0]["error"]
+    assert router.routes[0].call_count == embed_calls  # refused before paying for embeddings
+    r = upload_private(c, ALICE, "big.md", "x" * (1024 * 1024 + 10))
+    assert "larger than 1 MB" in r.json()["detail"]["results"][0]["error"]
+    assert upload_private(c, ALICE).json()[0]["status"] == "added"
+    r = upload_private(c, ALICE, "second.md", "Another short note.")
+    assert "remove one first" in r.json()["detail"]["results"][0]["error"]
+
+
+def test_private_uploads_expire(private_client):
+    c = private_client
+    doc = upload_private(c, ALICE).json()[0]["document_id"]
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
+        conn.execute("UPDATE documents SET expires_at = now() - interval '1 minute' WHERE id = %s", (doc,))
+    assert not any(d["private"] for d in c.get("/documents", headers=ALICE).json())  # hidden at once
+    hits = c.post("/search", headers=ALICE, json={"query": "zanzibarquokka", "mode": "keyword"}).json()
+    assert all("Zanzibarquokka" not in h["text"] for h in hits)
+    assert upload_private(c, ALICE, "other.md", "A fresh note about llamas.").json()[0]["status"] == "added"  # cleans up
+    with psycopg.connect(TEST_DB) as conn:
+        assert conn.execute("SELECT count(*) FROM documents WHERE id = %s", (doc,)).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM chunks WHERE document_id = %s", (doc,)).fetchone()[0] == 0
+
+
+def test_private_upload_text_stays_out_of_traces(private_client, router):
+    c = private_client
+    doc = upload_private(c, ALICE).json()[0]["document_id"]
+    fake = FakeLangfuse()
+    c.app.state.tracer.client = fake
+    mock_chat(router, "Your salary is 91,000 dollars [1].")
+    assert c.post("/ask", headers=ALICE, json={"question": "my salary?", "document_ids": [doc]}).status_code == 200
+    (trace,) = fake.traces
+    answer = trace.children[-1]
+    assert answer.fields["input"] == answer.fields["output"] == "[omitted: private upload]"
+    assert trace.fields["output"]["answer"] == "[omitted: private upload]"
+    assert "91,000" not in json.dumps([trace.fields, *[ch.fields for ch in trace.children]], default=str)
+
+
+# ---- web search fallback --------------------------------------------------------
+
+ANTHROPIC = "https://api.anthropic.com/v1/messages"
+
+
+def web_reply(text_blocks, searches=1, stop="end_turn", results=None):
+    """A Claude response that used web search, shaped like the documented API response."""
+    url = "https://www.uscis.gov/processing-times"
+    content = [{"type": "text", "text": "I'll search official sites."},
+               {"type": "server_tool_use", "id": "srv_1", "name": "web_search",
+                "input": {"query": "I-485 processing time"}},
+               {"type": "web_search_tool_result", "tool_use_id": "srv_1",
+                "content": results if results is not None else [
+                    {"type": "web_search_result", "url": url, "title": "Check Case Processing Times",
+                     "encrypted_content": "x", "page_age": "December 1, 2026"}]}]
+    content += text_blocks
+    return {"model": "claude-sonnet-5-5", "stop_reason": stop, "content": content,
+            "usage": {"input_tokens": 5000, "output_tokens": 200, "server_tool_use": {"web_search_requests": searches}}}
+
+
+def cite(text, url="https://www.uscis.gov/processing-times", title="Check Case Processing Times"):
+    return {"type": "text", "text": text, "citations": [
+        {"type": "web_search_result_location", "url": url, "title": title, "encrypted_index": "e",
+         "cited_text": "Processing times..."}]}
+
+
+def test_web_search_answers_from_official_sites_with_sources(env, router):
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    sent = []
+
+    def anthropic(request):
+        sent.append(json.loads(request.content))
+        return respx.MockResponse(200, json=web_reply([
+            {"type": "text", "text": "Based on the results, "},
+            cite("USCIS publishes processing times by form and office on its website."),
+            {"type": "text", "text": " Times change often."}]))
+
+    router.post(ANTHROPIC).mock(side_effect=anthropic)
+    from app.main import app
+    with TestClient(app) as c:
+        assert c.get("/health").json()["web_search"] is True
+        r = c.post("/ask/web", json={"question": "What is the I-485 processing time?"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["found"] is True and body["searches"] == 1 and body["queries"] == ["I-485 processing time"]
+    assert body["answer"] == ("Based on the results, USCIS publishes processing times by form and office on its "
+                              "website. [1] Times change often.")  # "I'll search…" before the search is dropped
+    assert body["sources"] == [{"number": 1, "url": "https://www.uscis.gov/processing-times",
+                                "title": "Check Case Processing Times", "page_age": "December 1, 2026"}]
+    assert body["usage"]["cost_usd"] == round(5000 * 2 / 1e6 + 200 * 10 / 1e6 + 0.01, 6)  # tokens + 1 search
+    tool = sent[0]["tools"][0]
+    assert tool["type"] == "web_search_20250305" and tool["max_uses"] == 2
+    assert "uscis.gov" in tool["allowed_domains"] and "temperature" not in sent[0]
+
+
+def test_web_search_says_so_when_official_sites_dont_answer(env, router):
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    router.post(ANTHROPIC).respond(json=web_reply(
+        [{"type": "text", "text": "I couldn't find this on official websites."}], results=[]))
+    from app.main import app
+    with TestClient(app) as c:
+        body = c.post("/ask/web", json={"question": "Who won the Super Bowl in 2024?"}).json()
+    assert body["found"] is False and body["sources"] == [] and body["answer"].startswith("I couldn't find")
+
+
+def test_web_search_continues_a_paused_turn_and_has_a_daily_cap(env, router):
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    env.setenv("WEB_SEARCH_PER_DAY", "1")
+    get_settings.cache_clear()
+    replies = iter([web_reply([], stop="pause_turn"),
+                    {"model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+                     "usage": {"input_tokens": 100, "output_tokens": 20, "server_tool_use": {"web_search_requests": 1}},
+                     "content": [cite("Fees are listed on the USCIS fee schedule.", "https://www.uscis.gov/fees", "Fees")]}])
+    route = router.post(ANTHROPIC).mock(side_effect=lambda req: respx.MockResponse(200, json=next(replies)))
+    from app.main import app
+    with TestClient(app) as c:
+        body = c.post("/ask/web", json={"question": "What is the I-765 fee?"}).json()
+        assert body["found"] and body["searches"] == 2 and body["sources"][0]["url"] == "https://www.uscis.gov/fees"
+        second = json.loads(route.calls[1].request.content)["messages"]
+        assert second[-1]["role"] == "assistant"  # the paused turn was sent back to finish
+        r = c.post("/ask/web", json={"question": "Again?"})
+    assert r.status_code == 429 and "web searches are used up" in r.json()["detail"]
+
+
+def test_web_search_needs_claude(client):
+    assert client.get("/health").json()["web_search"] is False
+    assert client.post("/ask/web", json={"question": "anything"}).status_code == 503

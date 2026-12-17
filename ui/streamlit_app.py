@@ -7,6 +7,7 @@ import html
 import json
 import os
 import re
+import secrets
 
 import httpx
 import streamlit as st
@@ -24,6 +25,13 @@ st.set_page_config(page_title="DocuMind", page_icon="📘", layout="centered", i
 _visitor_ip = getattr(st.context, "ip_address", None)
 if isinstance(_visitor_ip, str) and _visitor_ip:
     HEADERS = {**HEADERS, "X-Forwarded-For": _visitor_ip}
+
+# A random id for this browser session. When private uploads are on, the API shows each
+# visitor only their own files; this id is how it tells visitors apart. A page refresh starts
+# a new session.
+if "visitor_session" not in st.session_state:
+    st.session_state.visitor_session = secrets.token_urlsafe(24)
+HEADERS = {**HEADERS, "X-DocuMind-Session": st.session_state.visitor_session}
 
 DOC_SUGGESTIONS = [
     "Summarize this document",
@@ -85,6 +93,19 @@ a.cite { display: inline-flex; align-items: center; justify-content: center; min
 a.cite:hover { background: #99F6E4; }
 .notfound { border: 1px solid #FDE68A; background: #FFFBEB; border-radius: 12px; padding: 12px 14px; color: #92400E; font-size: 14px; }
 .notfound b { display: block; margin-bottom: 2px; }
+[class*="st-key-webans-"] { background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 12px; padding: 12px 14px 8px;
+  margin-top: 10px; }
+[class*="st-key-webans-"] p, [class*="st-key-webans-"] li { font-size: 14.5px; color: #1E293B; }
+.webhead { font-size: 13px; font-weight: 600; color: #1D4ED8; margin-bottom: 4px; }
+.webhead span { font-weight: 400; color: #475569; }
+a.webcite { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
+  margin: 0 1px; border-radius: 9px; background: #DBEAFE; color: #1D4ED8 !important; font-size: 11px; font-weight: 600;
+  text-decoration: none; vertical-align: 1px; }
+.websrc { font-size: 13px; margin: 6px 0 2px; padding-left: 0; list-style: none; }
+.websrc li { margin: 3px 0; }
+.websrc a { color: #1D4ED8; text-decoration: none; }
+.websrc small { color: #64748B; }
+.webnote { font-size: 12px; color: #64748B; margin-top: 6px; }
 .meta { font-size: 12px; color: #94A3B8; margin: 4px 0 2px; }
 .srclabel { font-size: 12px; font-weight: 600; color: #64748B; text-transform: uppercase; letter-spacing: .05em; margin: 12px 0 6px; }
 
@@ -146,7 +167,8 @@ def error_text(r: httpx.Response) -> str:
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def load_status() -> dict:
+def load_status(visitor_session: str) -> dict:
+    """Cached per visitor: with private uploads, each visitor's document list is their own."""
     health = api("GET", "/health").json()
     docs = api("GET", "/documents").json()
     providers = api("GET", "/providers").json()
@@ -237,6 +259,44 @@ def source_card(s: dict, key: str, answer: str) -> str:
             f'</div></details>')
 
 
+def with_web_chips(answer: str, sources: list[dict]) -> str:
+    """[2] -> a small numbered chip that opens web source 2 in a new tab."""
+    urls = {s["number"]: s["url"] for s in sources}
+    safe = answer.replace("<", "&lt;")
+
+    def repl(m: re.Match) -> str:
+        nums = [int(x) for x in re.split(r"\s*[,;]\s*", m.group(1))]
+        return "".join(f'<a class="webcite" href="{html.escape(urls[n])}" target="_blank" rel="noopener" '
+                       f'title="Open source {n}">{n}</a>' for n in nums if n in urls)
+    return _MARKER_GROUP.sub(repl, safe)
+
+
+def show_web(entry: dict, key: str) -> None:
+    """The web search fallback: kept visibly apart from answers from the documents."""
+    web = entry["web"]
+    with st.container(key=f"webans-{key}"):
+        if web.get("error"):
+            st.html(f'<div class="webhead">🌐 Web search didn\'t work <span>· {html.escape(web["error"])}</span></div>')
+            return
+        st.html(f'<div class="webhead">🌐 Not in {html.escape(corpus or "the documents")} · '
+                f'<span>From official websites</span></div>')
+        if not web.get("found"):
+            st.markdown("Official websites didn't have a clear answer either.")
+            return
+        st.markdown(with_web_chips(web["answer"], web["sources"]), unsafe_allow_html=True)
+        items = "".join(
+            f'<li>{s["number"]}. <a href="{html.escape(s["url"])}" target="_blank" rel="noopener">'
+            f'{html.escape(s["title"])}</a> <small>{html.escape(s["url"].split("/")[2])}'
+            f'{" · " + html.escape(s["page_age"]) if s.get("page_age") else ""}</small></li>' for s in web["sources"])
+        meta = ""
+        if st.session_state.get("show_details", False):
+            cost = (web.get("usage") or {}).get("cost_usd")
+            meta = (f' · {web.get("searches", 0)} search{"es" if web.get("searches") != 1 else ""} · '
+                    f'{web.get("latency_ms", 0) / 1000:.1f} s{f" · ${cost:.4f}" if cost is not None else ""}')
+        st.html(f'<ul class="websrc">{items}</ul><div class="webnote">Web pages change. Open the linked page '
+                f'before relying on it{meta}.</div>')
+
+
 def show_answer(entry: dict, key: str) -> None:
     with st.container(key=f"answer-{key}"):
         if entry.get("idk"):
@@ -246,6 +306,15 @@ def show_answer(entry: dict, key: str) -> None:
                              flags=re.I)
             if related and related != entry.get("answer"):  # the model added related rules after declining
                 st.markdown(with_chips(related, len(entry["sources"]), key), unsafe_allow_html=True)
+            if entry.get("web"):
+                show_web(entry, key)
+            elif entry.get("can_web") and health.get("web_search"):
+                if st.button("Search official websites", icon=":material/travel_explore:", key=f"web-{key}",
+                             help="Searches uscis.gov, state.gov and other official U.S. government sites"):
+                    with st.spinner("Searching official websites…"):
+                        r = api("POST", "/ask/web", json={"question": entry["question"]})
+                    entry["web"] = r.json() if r.status_code == 200 else {"error": error_text(r)}
+                    st.rerun()
         else:
             st.markdown(with_chips(entry["answer"], len(entry["sources"]), key), unsafe_allow_html=True)
         if entry.get("truncated"):
@@ -273,7 +342,7 @@ for k, v in {"history": [], "show_sources": True, "show_details": False, "scope"
     st.session_state.setdefault(k, v)
 
 try:
-    status = load_status()
+    status = load_status(st.session_state.visitor_session)
 except Exception as e:  # API down: say so plainly and stop
     st.html('<div class="hero"><h1>DocuMind is starting up</h1><p>The answer service isn\'t reachable yet. '
             'If you just started it, wait a few seconds and refresh.</p></div>')
@@ -281,13 +350,17 @@ except Exception as e:  # API down: say so plainly and stop
     st.stop()
 
 health, docs, providers = status["health"], status["docs"], status["providers"]
+private_mode = bool(health.get("uploads_private"))
+limits = health.get("private_uploads") or {}
+shared_docs = [d for d in docs if not d.get("private")]  # the site's library, not this visitor's uploads
 configured = [p for p in providers if p["configured"]]
 doc_by_id = {d["id"]: d for d in docs}
 st.session_state.scope = [i for i in st.session_state.scope if i in doc_by_id]  # forget deleted documents
 scoped = [doc_by_id[i] for i in st.session_state.scope]
 scope_name = (short_title(scoped[0]["title"]) if len(scoped) == 1 else f"{len(scoped)} documents") if scoped else ""
-is_uscis = any("uscis" in (d["title"] + d["source"]).lower() for d in docs)
-corpus = scope_name or ("the USCIS Policy Manual" if is_uscis and len(docs) == 1 else ("your documents" if docs else ""))
+is_uscis = any("uscis" in (d["title"] + d["source"]).lower() for d in shared_docs)
+corpus = scope_name or ("the USCIS Policy Manual" if is_uscis and len(shared_docs) == 1
+                        else ("your documents" if docs else ""))
 
 # Top bar: brand on the left, actions on the right
 with st.container(key="topbar"):
@@ -313,26 +386,42 @@ with st.container(key="topbar"):
         st.toggle("Show sources", key="show_sources")
         st.toggle("Show cost and speed", key="show_details")
     with actions.popover("Library", icon=":material/library_books:", width="content"):
-        st.markdown(f"**{len(docs)} document{'s' if len(docs) != 1 else ''}** · {health['chunks']:,} passages")
+        n_passages = sum(d["chunks"] for d in shared_docs)
+        st.markdown(f"**{len(shared_docs)} document{'s' if len(shared_docs) != 1 else ''}** · {n_passages:,} passages")
         if docs:
             options = [0] + [d["id"] for d in docs]
             current = st.session_state.scope[0] if len(st.session_state.scope) == 1 else 0
-            choice = st.selectbox("Ask about", options, index=options.index(current),
-                                  format_func=lambda i: "All documents" if i == 0 else short_title(doc_by_id[i]["title"]))
+
+            def doc_label(i: int) -> str:
+                if i == 0:
+                    return "All documents"
+                d = doc_by_id[i]
+                return f"🔒 {d['source']} (yours)" if d.get("private") else short_title(d["title"])
+            choice = st.selectbox("Ask about", options, index=options.index(current), format_func=doc_label)
             if choice != current:
                 st.session_state.scope = [] if choice == 0 else [choice]
                 st.session_state.history = []
                 st.rerun()
-            if current and health.get("uploads_enabled", True):
-                if st.button("Remove from library", icon=":material/delete:", use_container_width=True):
+            can_remove = current and health.get("uploads_enabled", True) and (
+                not private_mode or doc_by_id[current].get("private"))  # visitors remove only their own files
+            if can_remove:
+                if st.button("Remove" if private_mode else "Remove from library", icon=":material/delete:",
+                             use_container_width=True):
                     api("DELETE", f"/documents/{current}")
                     st.session_state.scope, st.session_state.history = [], []
                     load_status.clear()
                     st.rerun()
         if health.get("uploads_enabled", True):
+            if private_mode:
+                st.markdown("**Ask about your own document**")
+                st.caption(f"🔒 Private to you: nobody else can see or search it. Up to {limits.get('max_files', 3)} "
+                           f"files, {limits.get('max_mb', 5)} MB and about {limits.get('max_pages', 60)} pages each. "
+                           f"Deleted after {limits.get('ttl_hours', 6):g} hours; refreshing the page starts over.")
             uploads = st.file_uploader("Add documents", type=["pdf", "md", "txt", "html", "htm"],
-                                       accept_multiple_files=True, label_visibility="collapsed")
-            if uploads and st.button("Add to library", type="primary", use_container_width=True):
+                                       accept_multiple_files=True, label_visibility="collapsed",
+                                       key=f"uploader-{st.session_state.get('uploads_done', 0)}")
+            if uploads and st.button("Upload privately" if private_mode else "Add to library", type="primary",
+                                     use_container_width=True):
                 with st.spinner("Reading and indexing…"):
                     r = api("POST", "/documents", files=[("files", (f.name, f.getvalue())) for f in uploads])
                 if r.status_code == 200:
@@ -345,11 +434,16 @@ with st.container(key="topbar"):
                             st.toast(f"{res['file']}: {res['status']} ({res['chunks']} passages)")
                     load_status.clear()
                     if added:  # questions now go to what was just uploaded
+                        st.session_state.uploads_done = st.session_state.get("uploads_done", 0) + 1  # empty the box
                         st.session_state.scope = added
                         st.session_state.history = []
                         st.rerun()
                 else:
-                    st.error(error_text(r))
+                    try:  # per-file reasons (too long, too many files…) when every file was refused
+                        for res in r.json()["detail"]["results"]:
+                            st.warning(f"{res['file']}: {res['error']}")
+                    except (ValueError, KeyError, TypeError):
+                        st.error(error_text(r))
         else:
             st.caption("Adding documents is turned off on this site.")
 
@@ -374,8 +468,9 @@ if not st.session_state.history and not question:
         n = sum(d["chunks"] for d in scoped)
         pill = f'<span class="pill"><span class="dot"></span>{n:,} passage{"s" if n != 1 else ""} · ready</span>'
     else:
-        pill = (f'<span class="pill"><span class="dot"></span>{health["chunks"]:,} passages from '
-                f'{len(docs)} document{"s" if len(docs) != 1 else ""}</span>') if docs else ""
+        n_shared = sum(d["chunks"] for d in shared_docs)
+        pill = (f'<span class="pill"><span class="dot"></span>{n_shared:,} passages from '
+                f'{len(shared_docs)} document{"s" if len(shared_docs) != 1 else ""}</span>') if shared_docs else ""
     st.html(f'<div class="hero"><h1>{title}</h1><p>Clear answers that show the exact section and page they come '
             f'from.</p>{pill}</div>')
     if not docs:
@@ -448,7 +543,9 @@ if question:
                 f"{(usage.get('input_tokens') or 0) + (usage.get('output_tokens') or 0):,} tokens"]
         entry = {"question": question, "answer": "".join(raw), "sources": state["sources"],
                  "citations": done.get("citations", []), "idk": done.get("idk", False),
-                 "truncated": done.get("truncated", False), "meta": meta}
+                 "truncated": done.get("truncated", False), "meta": meta,
+                 # web search only for the shared library, never for a visitor's own (private) files
+                 "can_web": not any(d.get("private") for d in scoped)}
         st.session_state.history.append(entry)
         show_answer(entry, key=str(len(st.session_state.history) - 1))
 

@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS documents (
     title TEXT NOT NULL,
     content_hash TEXT NOT NULL,       -- lets ingest skip files that haven't changed
     chunk_count INTEGER NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    owner TEXT,                       -- NULL: the shared library. Otherwise a visitor's private upload
+    expires_at TIMESTAMPTZ            -- private uploads are deleted after this
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
@@ -44,7 +46,13 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
-SCHEMA_VERSION = "2"
+# Indexes on columns added by a migration: run after the migrations, not with the tables.
+POST_MIGRATION_SQL = """
+CREATE INDEX IF NOT EXISTS documents_owner_idx ON documents (owner) WHERE owner IS NOT NULL;
+"""
+
+
+SCHEMA_VERSION = "3"
 
 # Upgrades a database created by an earlier version of DocuMind, keeping its data.
 MIGRATE_TO_2 = """
@@ -54,6 +62,14 @@ ALTER TABLE chunks ADD COLUMN tsv TSVECTOR
     GENERATED ALWAYS AS (to_tsvector('english', coalesce(section, '') || ' ' || text)) STORED;
 CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING GIN (tsv);
 """
+
+# Version 3: private uploads (an owner and an expiry time per document).
+MIGRATE_TO_3 = """
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS owner TEXT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+"""
+
+MIGRATIONS = [("2", MIGRATE_TO_2), ("3", MIGRATE_TO_3)]
 
 
 class EmbeddingMismatch(Exception):
@@ -80,11 +96,14 @@ async def init_db(settings: Settings) -> AsyncConnectionPool:
                 f"database (python -m app.rag.ingest --reset) and ingest again."
             )
 
-        if meta.get("schema_version") != SCHEMA_VERSION:
-            logger.info("upgrading database schema to version %s", SCHEMA_VERSION)
-            await conn.execute(MIGRATE_TO_2)
-            await conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', %s) "
-                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (SCHEMA_VERSION,))
+        current = int(meta.get("schema_version") or 1)
+        for version, sql in MIGRATIONS:  # run only the upgrades this database hasn't had yet
+            if current < int(version):
+                logger.info("upgrading database schema to version %s", version)
+                await conn.execute(sql)
+                await conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', %s) "
+                                   "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (version,))
+        await conn.execute(POST_MIGRATION_SQL)
 
     async def configure(conn: psycopg.AsyncConnection) -> None:
         await register_vector_async(conn)

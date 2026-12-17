@@ -356,8 +356,15 @@ def embedding_text(title: str, chunk: Chunk) -> str:
 # ---- embed + store --------------------------------------------------------------
 
 
+class TooLarge(ValueError):
+    """A document over the size limit for private uploads (refused before paying for embeddings)."""
+
+
 async def ingest_document(pool: AsyncConnectionPool, embedder: Embedder, settings: Settings,
-                          source: str, doc: LoadedDoc, content_hash: str) -> IngestResult:
+                          source: str, doc: LoadedDoc, content_hash: str, *, owner: str | None = None,
+                          ttl_hours: float | None = None, max_chunks: int | None = None) -> IngestResult:
+    """Chunk, embed and store a document. `owner` makes it a private upload (with `ttl_hours`
+    until it's deleted); `max_chunks` refuses documents that are too long."""
     async with pool.connection() as conn:
         row = await (await conn.execute(
             "SELECT id, content_hash, chunk_count FROM documents WHERE source = %s", (source,))).fetchone()
@@ -367,14 +374,19 @@ async def ingest_document(pool: AsyncConnectionPool, embedder: Embedder, setting
     chunks = chunk_document(doc, settings)
     if not chunks:
         raise ValueError(f"no text could be extracted from {source} (scanned PDF? try OCR first)")
+    if max_chunks and len(chunks) > max_chunks:
+        raise TooLarge(f"too long for this demo: {len(chunks)} passages, the limit is {max_chunks} "
+                       f"(about {max_chunks * 3 // 5} pages)")
     vectors = await embedder.embed([embedding_text(doc.title, c) for c in chunks], kind="document")
 
     async with pool.connection() as conn, conn.transaction():
         if row:
             await conn.execute("DELETE FROM documents WHERE id = %s", (row[0],))  # chunks cascade
         doc_id = (await (await conn.execute(
-            "INSERT INTO documents (source, title, content_hash, chunk_count) VALUES (%s, %s, %s, %s) RETURNING id",
-            (source, doc.title, content_hash, len(chunks)))).fetchone())[0]
+            "INSERT INTO documents (source, title, content_hash, chunk_count, owner, expires_at) "
+            "VALUES (%s, %s, %s, %s, %s, now() + make_interval(secs => %s)) RETURNING id",
+            (source, doc.title, content_hash, len(chunks), owner,
+             ttl_hours * 3600 if owner and ttl_hours else None))).fetchone())[0]
         async with conn.cursor() as cur:
             await cur.executemany(
                 "INSERT INTO chunks (document_id, chunk_index, page, section, text, embedding) "
@@ -386,10 +398,12 @@ async def ingest_document(pool: AsyncConnectionPool, embedder: Embedder, setting
 
 
 async def ingest_bytes(pool: AsyncConnectionPool, embedder: Embedder, settings: Settings,
-                       name: str, data: bytes) -> IngestResult:
+                       name: str, data: bytes, *, source: str | None = None, owner: str | None = None,
+                       ttl_hours: float | None = None, max_chunks: int | None = None) -> IngestResult:
     doc = load_bytes(name, data)
     content_hash = hashlib.sha256(f"v{INGEST_VERSION}:".encode() + data).hexdigest()
-    return await ingest_document(pool, embedder, settings, name, doc, content_hash)
+    return await ingest_document(pool, embedder, settings, source or name, doc, content_hash, owner=owner,
+                                 ttl_hours=ttl_hours, max_chunks=max_chunks)
 
 
 # ---- command line ---------------------------------------------------------------

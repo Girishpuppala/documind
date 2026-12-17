@@ -6,6 +6,8 @@ Ask questions about a set of documents and get answers with citations, plus an e
 - **Hybrid search:** vector (meaning) search plus BM25-style keyword search in Postgres, merged with Reciprocal Rank Fusion
 - **Understands how people ask:** shorthand like "h1b", "f1" or "i765" becomes "H-1B", "F-1" and "Form I-765", and a small model rewrites casual questions into the documents' own terms before searching
 - **Reranking (optional):** the top 20 results can be re-scored down to 5 with a local cross-encoder (FlashRank) or Cohere Rerank. It's off by default because on the USCIS manual it lowered accuracy (see [Evals](#evals))
+- **Web search fallback:** when the manual doesn't answer, one click searches **official U.S. government sites only** (uscis.gov, state.gov, …) with Claude's web search tool. The result appears in a separate "From official websites" box with links to the exact pages, never mixed into answers from the manual
+- **Private uploads on the live site:** visitors can upload their own PDF and ask about it. Each file is visible and searchable only in that visitor's session, is capped at 5 MB / about 60 pages, and is deleted after 6 hours; nobody can change the shared manual
 - **Ask about one document:** upload a file and DocuMind switches to asking about just that file (an "Asking about" chip shows it; clear it to search everything). Small documents are read whole, so "what does it say?" or "summarize it" gets a complete answer; broad questions about big documents get passages spread across the whole document
 - **Citations:** every answer cites numbered sources `[1]`, which link back to the exact passage and its section (e.g. *Volume 2 › Part F › Chapter 5 › C. F-1 Student Optional Practical Training*)
 - **Section-aware:** passages never mix two sections, search knows each passage's heading path, and the model also sees the text just before and after each source
@@ -159,7 +161,7 @@ Rate limits are off by default for local use, and on in the Render setup:
 | `RATE_LIMIT_PER_MINUTE` | 5 | Questions per visitor per minute |
 | `RATE_LIMIT_PER_DAY` | 30 | Questions per visitor per day |
 | `RATE_LIMIT_GLOBAL_PER_DAY` | 300 | All visitors together: a hard cap on daily spend |
-| `UPLOADS_ENABLED` | false | Strangers can't add or delete documents |
+| `UPLOADS_ENABLED` + `UPLOADS_PRIVATE` | true + true | Visitors upload privately; nobody can touch the shared manual (see "Private uploads") |
 
 Over a limit, the API answers `429` with a `Retry-After` header. The UI passes each visitor's IP to the API, so limits apply per person, not to the UI server as a whole.
 
@@ -227,6 +229,27 @@ docker compose exec api python evals/run_evals.py --provider anthropic --compare
 | Correctly said "I don't know" | It declined a question the manual can't answer |
 | Answers with citations | Share of answers that cite at least one source |
 
+## Web search fallback
+
+Some questions are about things the manual doesn't contain, such as current processing times, fees or visa bulletin dates. When DocuMind says "Not found in the documents," it offers a **Search official websites** button:
+
+- **Official sources only.** `POST /ask/web` calls Claude's [web search tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) with `allowed_domains` set to U.S. government sites (uscis.gov, state.gov, dhs.gov, ice.gov, cbp.gov, dol.gov, justice.gov, federalregister.gov, ecfr.gov, usa.gov; set `WEB_SEARCH_DOMAINS` to a JSON list such as `["uscis.gov", "state.gov"]` to change them). Forums and law-firm blogs never appear, and a question no official site answers ("Who won the Super Bowl?") still gets "I couldn't find this on official websites."
+- **Kept apart from the manual.** Web answers come from a separate endpoint and appear in their own box, labelled "Not in the USCIS Policy Manual · From official websites," with numbered links to the exact pages and their dates. They're never mixed into answers from the manual, and the evals above measure the manual alone.
+- **On request, not automatic.** The visitor decides when it's worth the extra time (5–10 s) and cost: about 2–4¢, which is up to 2 searches at $10 per 1,000 plus tokens. `WEB_SEARCH_PER_DAY` caps searches for everyone together (50 on Render), on top of the normal per-visitor limits.
+- **Not for private uploads.** The button only appears for questions about the shared library, so nothing about a visitor's own file is sent to a web search.
+
+## Private uploads
+
+On a public site, the shared library (the USCIS manual) is read-only, and visitors can still ask about their own documents. With `UPLOADS_PRIVATE=true`:
+
+- **Private by design.** The UI gives each browser session a random, unguessable id and sends it with every request. An upload is stored with that id as its owner, so listing, searching (vector and keyword), asking about and deleting a file only work for the session that uploaded it. Every other visitor's search excludes it in SQL, and asking about someone else's document id answers "not found."
+- **Cheap and bounded.** At most 3 files per visitor, 5 MB and about 60 pages each. Size is checked *before* the file is embedded, so an oversized upload costs nothing. Embedding a 60-page PDF with OpenAI costs well under a tenth of a cent.
+- **Temporary.** Files expire after 6 hours and a background task deletes them, chunks included. Refreshing the page starts a new session, so earlier uploads become unreachable straight away.
+- **Kept out of traces.** When an answer uses a private upload, Langfuse records the question, timings and cost, but not the document's text or the answer.
+- **Shared library protected.** Visitors can't delete or replace anything ingested from the command line, and the health endpoint counts only the shared library, so nobody can tell what others uploaded.
+
+Tests cover the isolation: two visitors uploading files with the same name, one visitor trying to list, search, ask about or delete the other's file, the limits, expiry, and traces.
+
 ## Tracing (Langfuse)
 
 With Langfuse keys set, every `/ask` becomes one trace, so you can open any question and see what happened:
@@ -273,9 +296,13 @@ Everything is set in `.env`; see `.env.example` for the full list. The most impo
 | `OVERVIEW_CHUNKS` | `10` | Passages spread across a bigger document for "summarize this"-type questions |
 | `ANSWER_MAX_TOKENS` | `1500` | Longest answer; the app says so when an answer is cut short |
 | `DOCUMIND_API_KEY` | empty | When set, the API requires `Authorization: Bearer <key>` |
-| `UPLOADS_ENABLED` | `true` | Turn off on a public deployment |
+| `UPLOADS_ENABLED` | `true` | `false` turns uploading and deleting off entirely |
+| `UPLOADS_PRIVATE` | `false` | `true` for a public site: each visitor's uploads are private to them (see "Private uploads") |
+| `PRIVATE_UPLOAD_MAX_MB` / `PRIVATE_UPLOAD_MAX_CHUNKS` | `5` / `100` | Size limits for a private upload (100 passages ≈ 60 pages) |
+| `PRIVATE_UPLOADS_PER_SESSION` / `PRIVATE_UPLOAD_TTL_HOURS` | `3` / `6` | Files a visitor can have at once, and when they're deleted |
 | `RATE_LIMIT_*` | `0` (off) | See "Cost and rate limits" |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | empty (off) | See "Tracing (Langfuse)" |
+| `WEB_SEARCH` / `WEB_SEARCH_PER_DAY` | `true` / `0` | Web search fallback (needs Claude) and its daily cap for everyone (`0` = no extra cap) |
 | `LANGFUSE_HOST` | `https://us.cloud.langfuse.com` | Your Langfuse region's URL |
 | `MODEL_PRICES` | built in | USD per 1M tokens, `{"model": [input, output]}` |
 
@@ -375,6 +402,7 @@ documind/
   app/costs.py           tokens -> dollars
   app/ratelimit.py       per-visitor and daily limits
   app/tracing.py         optional Langfuse traces of every question
+  app/web.py             web search fallback on official sites (Claude's web search tool)
   app/config.py          settings from .env
   app/db.py              Postgres + pgvector schema and connection pool
   app/rag/ingest.py      load, clean, chunk, embed, store (also a CLI)
