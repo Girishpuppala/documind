@@ -1252,3 +1252,239 @@ def test_web_search_continues_a_paused_turn_and_has_a_daily_cap(env, router):
 def test_web_search_needs_claude(client):
     assert client.get("/health").json()["web_search"] is False
     assert client.post("/ask/web", json={"question": "anything"}).status_code == 503
+
+
+# ---- OPT timeline ----------------------------------------------------------------
+
+from datetime import date as _date  # noqa: E402
+
+from app.timeline import RULES, add_months, opt_timeline  # noqa: E402
+
+
+def test_add_months_handles_month_ends():
+    assert add_months(_date(2027, 1, 31), 1) == _date(2027, 2, 28)
+    assert add_months(_date(2027, 5, 15), 14) == _date(2028, 7, 15)
+    assert add_months(_date(2028, 2, 29), 12) == _date(2029, 2, 28)
+
+
+def test_opt_timeline_dates_follow_the_manuals_rules():
+    m = {x.key: x for x in opt_timeline(_date(2027, 5, 15), opt_start=_date(2027, 6, 1),
+                                         dso_recommendation=_date(2027, 4, 1), today=_date(2027, 3, 1))}
+    assert (m["opt_window"].date, m["opt_window"].end) == ("2027-02-14", "2027-07-14")  # -90 / +60 days
+    assert m["dso_30"].date == "2027-05-01"
+    assert m["start_60"].date == "2027-07-14"
+    assert m["within_14"].date == "2028-07-15"
+    assert m["twelve_months"].date == "2028-05-31" and m["twelve_months"].estimated  # 12 months from the start
+    assert m["grace_60"].date == "2028-07-30"
+    assert m["unemployment_90"].page == 471 and "stem_start" not in m
+    assert m["opt_window"].status == "now" and m["opt_window"].days_away == 135  # days left in the window
+    assert m["grace_60"].status == "upcoming"
+    for x in m.values():  # every date carries its rule, quoted, with the page
+        assert (x.page, x.quote) == RULES[x.key]
+
+
+def test_stem_and_cap_gap_timeline():
+    m = {x.key: x for x in opt_timeline(_date(2027, 5, 15), stem=True, opt_start=_date(2027, 6, 1),
+                                         opt_end=_date(2028, 5, 31), h1b_start_year=2028, today=_date(2028, 4, 1))}
+    assert not m["twelve_months"].estimated  # the EAD's real end date was given
+    assert (m["stem_window"].date, m["stem_window"].end) == ("2028-03-02", "2028-05-31")
+    assert (m["stem_start"].date, m["stem_start"].end) == ("2028-06-01", "2030-05-31")  # 24 months
+    assert m["grace_60"].date == "2030-07-30"  # 60 days after the STEM EAD
+    assert "unemployment_150" in m and "unemployment_90" not in m
+    assert "cap_gap" not in m  # STEM runs past October 1, 2028: no cap-gap needed
+    no_stem = {x.key: x for x in opt_timeline(_date(2027, 5, 15), opt_end=_date(2028, 5, 31), h1b_start_year=2028)}
+    assert no_stem["cap_gap"].date == "2028-10-01" and no_stem["cap_gap"].page == 480
+
+
+def test_timeline_endpoint(client):
+    r = client.post("/timeline", json={"program_end": "2027-05-15", "stem": True, "opt_start": "2027-06-01",
+                                       "today": "2027-03-01"})
+    assert r.status_code == 200, r.text
+    items = r.json()
+    assert items[0]["key"] == "opt_window" and items[0]["status"] == "now"
+    assert [i["date"] for i in items] == sorted(i["date"] for i in items)
+    assert all(i["quote"] and i["page"] for i in items)
+    bad = client.post("/timeline", json={"program_end": "2027-05-15", "opt_start": "2027-06-01", "opt_end": "2027-01-01"})
+    assert bad.status_code == 422
+
+
+def test_eval_threshold_fails_the_run_for_ci(client, router, tmp_path):
+    """--min-correct makes run_evals exit non-zero when answers get worse (how CI catches regressions)."""
+    sys.path.insert(0, str(ROOT / "evals"))
+    import run_evals
+    upload_samples(client)
+    verdict = {"correct": True}
+
+    def chat(request):
+        text = json.loads(request.content)["messages"][-1]["content"]
+        reply = json.dumps({**verdict, "reason": "x"}) if text.startswith("You are grading") else "Refunds [1]."
+        return respx.MockResponse(200, json={"model": "m", "message": {"content": reply}, "done": True,
+                                             "prompt_eval_count": 10, "eval_count": 5})
+
+    router.post(f"{OLLAMA}/api/chat").mock(side_effect=chat)
+    eval_set = tmp_path / "set.jsonl"
+    eval_set.write_text("\n".join(json.dumps({"id": f"q{i}", "question": "Can I get a refund?", "expected_answer": "30 days",
+                                              "expected_sources": ["billing-and-refunds.md"], "answerable": True})
+                                  for i in range(3)))
+    args = ["--api", "http://testserver", "--set", str(eval_set), "--out", str(tmp_path / "r.md"), "--min-correct", "0.8"]
+    real_client = run_evals.httpx.Client
+    run_evals.httpx.Client = lambda **kw: client
+    try:
+        assert run_evals.main(args) == 0
+        verdict["correct"] = False  # the answers got worse
+        assert run_evals.main(args) == 1
+    finally:
+        run_evals.httpx.Client = real_client
+
+
+def test_smoke_set_is_a_subset_of_the_uscis_set():
+    full = {json.loads(l)["id"]: json.loads(l) for l in (ROOT / "evals" / "uscis_eval_set.jsonl").read_text().splitlines()}
+    smoke = [json.loads(l) for l in (ROOT / "evals" / "smoke_set.jsonl").read_text().splitlines()]
+    assert len(smoke) == 10 and all(full[s["id"]] == s for s in smoke)
+    assert sum(not s["answerable"] for s in smoke) == 2
+
+
+# ---- self-check and the "auto" route ----------------------------------------------
+
+from app.verify import split_sentences  # noqa: E402
+
+
+def test_split_sentences_keeps_answer_text_for_highlighting():
+    answer = ("Annual plans can be refunded within 30 days [1]. Monthly plans can't be refunded [2].\n\n"
+              "- **Exception:** EU customers get 14 days [3].\n# Heading\nOK.")
+    assert split_sentences(answer) == ["Annual plans can be refunded within 30 days [1].",
+                                       "Monthly plans can't be refunded [2].",
+                                       "**Exception:** EU customers get 14 days [3]."]
+
+
+def fake_models(router, *, groq_answer="Refunds take 30 days [1].", checks=(), claude_answer="Refunds: 30 days [1].",
+                groq_status=200):
+    """Groq answers; Claude either checks an answer (Haiku, VERIFY_PROMPT) or answers (Sonnet)."""
+    verdicts = iter(checks)
+    calls = {"groq": 0, "check": 0, "claude": 0}
+
+    def groq(request):
+        calls["groq"] += 1
+        if groq_status != 200:
+            return respx.MockResponse(groq_status, json={"error": {"message": "Rate limit reached"}})
+        return respx.MockResponse(200, json={"model": "openai/gpt-oss-120b", "usage": {"prompt_tokens": 900, "completion_tokens": 30},
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": groq_answer}}]})
+
+    def anthropic(request):
+        body = json.loads(request.content)
+        text = body["messages"][-1]["content"]
+        if text.startswith("You check an answer"):
+            calls["check"] += 1
+            reply, model, tin = json.dumps(next(verdicts)), "claude-haiku-5-5", 1000
+        else:
+            calls["claude"] += 1
+            reply, model, tin = claude_answer, "claude-sonnet-5-5", 1000
+        return respx.MockResponse(200, json={"model": model, "stop_reason": "end_turn",
+                                             "usage": {"input_tokens": tin, "output_tokens": 40},
+                                             "content": [{"type": "text", "text": reply}]})
+
+    router.post(GROQ).mock(side_effect=groq)
+    router.post(ANTHROPIC).mock(side_effect=anthropic)
+    return calls
+
+
+@pytest.fixture
+def two_models(env):
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    env.setenv("GROQ_API_KEY", "gsk-test")
+    get_settings.cache_clear()
+
+
+HAIKU_CHECK = round(1000 * 0.10 / 1e6 + 40 * 0.50 / 1e6, 6)
+SONNET_ANSWER = round(1000 * 2 / 1e6 + 40 * 10 / 1e6, 6)
+
+
+def test_auto_keeps_the_free_answer_when_the_check_passes(two_models, router):
+    calls = fake_models(router, checks=[{"unsupported": [], "missing": []}])
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        body = c.post("/ask", json={"question": "refund on annual plan?", "provider": "auto"}).json()
+    assert body["provider"] == "groq" and body["route"]["escalated"] is False
+    assert body["verification"]["checked"] and body["verification"]["ok"]
+    assert calls == {"groq": 1, "check": 1, "claude": 0}
+    assert body["usage"]["cost_usd"] == HAIKU_CHECK  # the answer was free; only the check cost anything
+
+
+def test_auto_escalates_when_the_check_finds_a_missing_condition(two_models, router):
+    calls = fake_models(router, checks=[{"unsupported": [], "missing": ["Monthly plans can't be refunded."]},
+                                        {"unsupported": [], "missing": []}])
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        body = c.post("/ask", json={"question": "refund on annual plan?", "provider": "auto"}).json()
+    assert body["provider"] == "anthropic" and body["answer"] == "Refunds: 30 days [1]."
+    route = body["route"]
+    assert route["escalated"] and "missed a condition" in route["why"]
+    assert [st["provider"] for st in route["steps"]] == ["groq", "anthropic"] and route["steps"][0]["check"] == "failed"
+    assert calls == {"groq": 1, "check": 2, "claude": 1}
+    assert body["usage"]["cost_usd"] == round(2 * HAIKU_CHECK + SONNET_ANSWER, 6)
+
+
+def test_auto_goes_straight_to_claude_when_the_free_tier_is_busy(two_models, router):
+    calls = fake_models(router, groq_status=429, checks=[{"unsupported": [], "missing": []}])
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        r = c.post("/ask", json={"question": "refund on annual plan?", "provider": "auto", "stream": True})
+    events = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
+    done = events[-1]
+    assert events[0]["type"] == "sources" and events[1] == {"type": "delta", "delta": "Refunds: 30 days [1]."}
+    assert done["provider"] == "anthropic" and done["route"]["why"] == "the free model was busy"
+    assert calls["groq"] == 1 and calls["claude"] == 1
+
+
+def test_verify_flags_unsupported_sentences_on_a_normal_answer(env, router):
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    fake_models(router, claude_answer="Refunds take 30 days [1]. Refunds are paid in gold bars [2].",
+                checks=[{"unsupported": [2], "missing": []}])
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        body = c.post("/ask", json={"question": "refund?", "provider": "anthropic", "verify": True}).json()
+        plain = c.post("/ask", json={"question": "refund?", "provider": "anthropic"}).json()
+    v = body["verification"]
+    assert v["checked"] and not v["ok"] and v["unsupported"] == ["Refunds are paid in gold bars [2]."]
+    assert body["usage"]["cost_usd"] == round(SONNET_ANSWER + HAIKU_CHECK, 6)
+    assert plain["verification"] is None  # off unless asked for (or VERIFY_ANSWERS=true)
+
+
+def test_auto_needs_claude(client):
+    r = client.post("/ask", json={"question": "anything", "provider": "auto"})
+    assert r.status_code == 400 and "needs" in r.json()["detail"]
+
+
+def test_streamed_answers_get_checked_after_they_finish(env, router):
+    env.setenv("VERIFY_ANSWERS", "true")
+    get_settings.cache_clear()
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+    upload_ok = []
+
+    def anthropic(request):
+        body = json.loads(request.content)
+        if body["messages"][-1]["content"].startswith("You check an answer"):
+            return respx.MockResponse(200, json={"model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                                                 "usage": {"input_tokens": 1000, "output_tokens": 40},
+                                                 "content": [{"type": "text", "text": '{"unsupported": [], "missing": []}'}]})
+        events = [{"type": "message_start", "message": {"usage": {"input_tokens": 1000}}},
+                  {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Refunds take 30 days [1]."}},
+                  {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 40}},
+                  {"type": "message_stop"}]
+        return respx.MockResponse(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events),
+                                  headers={"content-type": "text/event-stream"})
+
+    router.post(ANTHROPIC).mock(side_effect=anthropic)
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        r = c.post("/ask", json={"question": "refund?", "provider": "anthropic", "stream": True})
+    done = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")][-1]
+    assert done["type"] == "done" and done["verification"]["checked"] and done["verification"]["ok"]
+    assert done["usage"]["cost_usd"] == round(SONNET_ANSWER + HAIKU_CHECK, 6)

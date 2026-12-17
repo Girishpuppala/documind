@@ -63,6 +63,7 @@ class Result:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
+    escalated: bool | None = None  # provider "auto": did the question go to the stronger model?
     error: str | None = None
 
 
@@ -155,6 +156,8 @@ def run_one(client: httpx.Client, args, item: dict, config: str, rerank: bool) -
     res.latency_ms = data["latency"]["total_ms"]
     res.input_tokens, res.output_tokens = data["usage"]["input_tokens"], data["usage"]["output_tokens"]
     res.cost_usd = data["usage"].get("cost_usd")
+    if data.get("route"):
+        res.escalated = bool(data["route"].get("escalated"))
 
     if item["answerable"]:
         res.hit_at_5 = retrieval_hit(item, data["sources"][:5])
@@ -195,6 +198,7 @@ def summarize(results: list[Result]) -> dict[str, str]:
         "Median latency": f"{statistics.median(lat):,.0f} ms" if lat else "n/a",
         "Avg tokens / question": f"{statistics.mean(tok):,.0f}" if tok else "n/a",
         "Avg cost / question": f"${statistics.mean(costs):.4f}" if costs else "n/a",
+        "Sent to the stronger model (auto)": pct([r.escalated for r in ok if r.escalated is not None]),
         "Errors": str(len(results) - len(ok)),
     }
 
@@ -221,7 +225,7 @@ def markdown(configs: dict[str, list[Result]], args) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run DocuMind evals against the API")
     ap.add_argument("--api", default="http://localhost:8000", help="DocuMind API URL")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "groq"], help="answering model provider")
+    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "groq", "auto"], help="answering model provider")
     ap.add_argument("--model", help="answering model (default: provider default)")
     ap.add_argument("--judge-provider", choices=["anthropic", "openai", "ollama", "groq"],
                     help="judge provider (default: same as --provider)")
@@ -233,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-rerank", action="store_true", help=argparse.SUPPRESS)  # the default now; kept for old commands
     ap.add_argument("--limit", type=int, help="only the first N questions")
     ap.add_argument("--api-key", help="DOCUMIND_API_KEY, if the API requires one")
+    ap.add_argument("--min-correct", type=float,
+                    help="fail (exit 1) if overall correctness is below this share, e.g. 0.8: for CI")
     ap.add_argument("--delay", type=float, default=0,
                     help="seconds to wait between questions (free tiers like Groq's limit tokens per minute)")
     args = ap.parse_args(argv)
@@ -268,6 +274,16 @@ def main(argv: list[str] | None = None) -> int:
                 f.write(json.dumps(asdict(r)) + "\n")
     print("\n" + report.split("\n## ")[0])
     print(f"Full report: {args.out}")
+    if args.min_correct is not None:
+        for name, results in configs.items():
+            graded = [r for r in results if r.correct is not None]
+            share = sum(r.correct for r in graded) / len(graded) if graded else 0.0
+            errors = sum(r.error is not None for r in results)
+            if share < args.min_correct or errors:
+                print(f"FAILED ({name}): {share:.0%} correct, {errors} error(s); needs at least "
+                      f"{args.min_correct:.0%} and no errors")
+                return 1
+            print(f"PASSED ({name}): {share:.0%} correct (needs {args.min_correct:.0%})")
     return 0
 
 

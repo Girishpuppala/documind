@@ -106,6 +106,25 @@ a.webcite { display: inline-flex; align-items: center; justify-content: center; 
 .websrc a { color: #1D4ED8; text-decoration: none; }
 .websrc small { color: #64748B; }
 .webnote { font-size: 12px; color: #64748B; margin-top: 6px; }
+mark.unsup { background: #FEF3C7; color: inherit; border-bottom: 2px dotted #D97706; padding: 0 1px; }
+.checkline { font-size: 12.5px; margin-top: 8px; line-height: 1.5; }
+.checkline.ok { color: #047857; } .checkline.warn { color: #B45309; } .checkline.route { color: #475569; }
+.checkline ul { margin: 2px 0 0 18px; padding: 0; }
+.tl { background: #fff; border: 1px solid #E2E8F0; border-radius: 16px; padding: 16px 18px; margin: 6px 0 14px; }
+.tl h3 { font-size: 17px; margin: 0 0 2px; color: #0F172A; }
+.tl .sub { font-size: 13px; color: #64748B; margin-bottom: 10px; }
+.tl .row { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid #F1F5F9; }
+.tl .when { flex: 0 0 165px; font-size: 13px; font-weight: 600; color: #0F766E; }
+.tl .what { flex: 1; min-width: 0; }
+.tl .when small { display: block; font-weight: 500; color: #64748B; }
+.tl .what b { font-size: 14px; color: #0F172A; }
+.tl .what p { font-size: 13px; color: #334155; margin: 2px 0 4px; }
+.tl .badge { display: inline-block; font-size: 11px; font-weight: 600; border-radius: 9px; padding: 1px 8px; margin-left: 6px; }
+.tl .now { background: #FEF3C7; color: #92400E; } .tl .upcoming { background: #CCFBF1; color: #115E59; }
+.tl .past { background: #F1F5F9; color: #64748B; } .tl .est { background: #EDE9FE; color: #5B21B6; }
+.tl details { font-size: 12.5px; color: #475569; } .tl summary { cursor: pointer; color: #0F766E; }
+.tl blockquote { margin: 4px 0 0; padding: 6px 10px; border-left: 3px solid #99F6E4; background: #F8FAFC; }
+.tl.past-row { opacity: .6; }
 .meta { font-size: 12px; color: #94A3B8; margin: 4px 0 2px; }
 .srclabel { font-size: 12px; font-weight: 600; color: #64748B; text-transform: uppercase; letter-spacing: .05em; margin: 12px 0 6px; }
 
@@ -204,17 +223,46 @@ def hide_markers(chunks):
         yield strip_citations(buf)
 
 
-def with_chips(answer: str, n_sources: int, key: str) -> str:
-    """[2] -> a small numbered chip that jumps to source 2. Raw HTML from the model is escaped."""
+def with_chips(answer: str, n_sources: int, key: str, unsupported: list[str] = ()) -> str:
+    """[2] -> a small numbered chip that jumps to source 2. Raw HTML from the model is escaped.
+    Sentences the self-check couldn't find in the sources are highlighted."""
     # Some models (e.g. gpt-oss) cite as 【2†L13-L16】: show those as [2] too
     answer = re.sub(r"【\s*(\d+(?:\s*[,;]\s*\d+)*)\s*(?:†[^】]*)?】", r"[\1]", answer)
     safe = answer.replace("<", "&lt;")
+    for sentence in unsupported:
+        esc = sentence.replace("<", "&lt;")
+        safe = safe.replace(esc, f'<mark class="unsup" title="Not found in the cited source">{esc}</mark>', 1)
 
     def repl(m: re.Match) -> str:
         nums = [int(x) for x in re.split(r"\s*[,;]\s*", m.group(1))]
         return "".join(f'<a class="cite" href="#src-{key}-{n}" title="Source {n}">{n}</a>'
                        if 1 <= n <= n_sources else "" for n in nums)
     return _MARKER_GROUP.sub(repl, safe)
+
+
+def check_lines(entry: dict) -> str:
+    """One or two short lines under an answer: the self-check result and, with Auto, the route taken."""
+    v, route, out = entry.get("verification") or {}, entry.get("route") or {}, []
+    names = {"groq": "The free model (Groq)", "anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama"}
+    if route:
+        if route.get("escalated"):
+            out.append(f'<div class="checkline route">↪ {html.escape(names.get(route["steps"][0]["provider"], "The first model"))} '
+                       f'was tried first; {html.escape(route.get("why", ""))}, so Claude answered.</div>')
+        else:
+            out.append('<div class="checkline route">Answered by the free model (Groq).</div>')
+    if v.get("checked"):
+        if v.get("ok"):
+            out.append('<div class="checkline ok">✓ Checked against its sources</div>')
+        else:
+            if v.get("unsupported"):
+                n = len(v["unsupported"])
+                out.append(f'<div class="checkline warn">⚠ The highlighted sentence{"s" if n != 1 else ""} '
+                           f'{"weren" if n != 1 else "wasn"}\'t found in the cited sources. Check before relying on '
+                           f'{"them" if n != 1 else "it"}.</div>')
+            if v.get("missing"):
+                items = "".join(f"<li>{html.escape(m)}</li>" for m in v["missing"])
+                out.append(f'<div class="checkline warn">⚠ The sources also mention:<ul>{items}</ul></div>')
+    return "".join(out)
 
 
 def highlight(text: str, answer: str) -> str:
@@ -297,6 +345,33 @@ def show_web(entry: dict, key: str) -> None:
                 f'before relying on it{meta}.</div>')
 
 
+def fmt_day(iso: str) -> str:
+    y, m, d = (int(x) for x in iso.split("-"))
+    return f"{['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m - 1]} {d}, {y}"
+
+
+def show_timeline(items: list[dict], inputs: dict) -> None:
+    """The student's own OPT dates, each with its rule quoted from the manual."""
+    rows = []
+    for it in items:
+        when = fmt_day(it["date"]) + (f" – {fmt_day(it['end'])}" if it.get("end") else "")
+        n = it.get("days_away")
+        badge = {"now": f"open now · {n} day{'s' if n != 1 else ''} left" if n is not None else "open now",
+                 "upcoming": f"in {n} day{'s' if n != 1 else ''}" if n is not None else "from this date",
+                 "past": "passed" if n is not None else "in effect"}[it["status"]]
+        est = '<span class="badge est">estimated</span>' if it.get("estimated") else ""
+        rows.append(
+            f'<div class="row{" past-row" if it["status"] == "past" else ""}"><div class="when">{html.escape(when)}'
+            f'<small><span class="badge {it["status"]}">{badge}</span></small></div>'
+            f'<div class="what"><b>{html.escape(it["title"])}</b>{est}<p>{html.escape(it["detail"])}</p>'
+            f'<details><summary>Rule: USCIS Policy Manual, page {it["page"]}</summary>'
+            f'<blockquote>“{html.escape(it["quote"])}”<br><small>{html.escape(it["section"])}</small></blockquote>'
+            f'</details></div></div>')
+    sub = f"Program ends {fmt_day(inputs['program_end'])}" + (" · STEM extension" if inputs.get("stem") else "")
+    st.html(f'<div class="tl"><h3>Your OPT dates</h3><div class="sub">{html.escape(sub)} · worked out from the '
+            f'manual\'s rules, not by AI. Confirm with your DSO before you file.</div>{"".join(rows)}</div>')
+
+
 def show_answer(entry: dict, key: str) -> None:
     with st.container(key=f"answer-{key}"):
         if entry.get("idk"):
@@ -316,7 +391,10 @@ def show_answer(entry: dict, key: str) -> None:
                     entry["web"] = r.json() if r.status_code == 200 else {"error": error_text(r)}
                     st.rerun()
         else:
-            st.markdown(with_chips(entry["answer"], len(entry["sources"]), key), unsafe_allow_html=True)
+            unsupported = (entry.get("verification") or {}).get("unsupported") or []
+            st.markdown(with_chips(entry["answer"], len(entry["sources"]), key, unsupported), unsafe_allow_html=True)
+        if check_lines(entry):
+            st.html(check_lines(entry))
         if entry.get("truncated"):
             st.html('<div class="cutoff">This answer was cut short. Ask a narrower question to get the rest.</div>')
         if st.session_state.get("show_details", False) and entry.get("meta"):
@@ -364,7 +442,7 @@ corpus = scope_name or ("the USCIS Policy Manual" if is_uscis and len(shared_doc
 
 # Top bar: brand on the left, actions on the right
 with st.container(key="topbar"):
-    left, right = st.columns([1, 1.25], vertical_alignment="center")
+    left, right = st.columns([1, 2.2], vertical_alignment="center")
     left.html('<div class="brand"><div class="logo">D</div><div><div class="name">DocuMind</div>'
               '<div class="tag">Answers with sources</div></div></div>')
     actions = right.container(horizontal=True, horizontal_alignment="right", gap="small")
@@ -372,19 +450,47 @@ with st.container(key="topbar"):
         st.session_state.history = []
         st.rerun()
     with actions.popover("Settings", icon=":material/tune:", width="content"):
-        names = [p["name"] for p in configured] or ["(none)"]
+        names = ([p["name"] for p in configured] or ["(none)"]) + (["auto"] if health.get("auto") else [])
         labels = {"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama (local, free)", "groq": "Groq (free)",
-                  "(none)": "No model set up"}
+                  "auto": "Auto: free model, Claude if the check fails", "(none)": "No model set up"}
         st.selectbox("Model", names, key="provider", format_func=lambda n: labels.get(n, n),
                      index=names.index("anthropic") if "anthropic" in names else 0)
         default_model = next((p["default_model"] for p in providers if p["name"] == st.session_state.provider), "")
         st.text_input("Model name", key="model", placeholder=default_model, help="Leave empty for the default")
         st.segmented_control("Search", ["hybrid", "vector", "keyword"], key="mode", default="hybrid",
                              help="Hybrid combines meaning-based and keyword search")
+        if any(p["name"] == "anthropic" for p in configured):
+            st.toggle("Check answers against sources", key="verify", value=bool(health.get("verify_default")),
+                      help="A second, fast model checks every sentence against the passages it cites")
         st.toggle("Rerank results", key="rerank", value=False)
         st.slider("Passages given to the model", 1, 10, 5, key="top_k")
         st.toggle("Show sources", key="show_sources")
         st.toggle("Show cost and speed", key="show_details")
+    if is_uscis:
+        with actions.popover("OPT dates", icon=":material/event:", width="content"):
+            st.markdown("**Your OPT, STEM OPT and cap-gap dates**")
+            st.caption("Calculated from the manual's rules, each one quoted. Nothing you type here is stored.")
+            with st.form("timeline_form", border=False):
+                program_end = st.date_input("Program end date (on your I-20)", value=None, format="MM/DD/YYYY")
+                opt_start = st.date_input("OPT start date (optional)", value=None, format="MM/DD/YYYY")
+                opt_end = st.date_input("OPT end date on your EAD (optional)", value=None, format="MM/DD/YYYY")
+                stem = st.checkbox("I plan to apply for the 24-month STEM extension")
+                h1b = st.number_input("H-1B cap petition start year (optional)", min_value=0, max_value=2100,
+                                      value=0, help="The year of the October 1 start date on your employer's petition")
+                if st.form_submit_button("Show my dates", type="primary", use_container_width=True):
+                    if not program_end:
+                        st.warning("Enter your program end date.")
+                    else:
+                        body = {"program_end": program_end.isoformat(), "stem": stem,
+                                "opt_start": opt_start.isoformat() if opt_start else None,
+                                "opt_end": opt_end.isoformat() if opt_end else None,
+                                "h1b_start_year": int(h1b) or None}
+                        r = api("POST", "/timeline", json=body)
+                        if r.status_code == 200:
+                            st.session_state.timeline = (r.json(), body)
+                            st.rerun()
+                        else:
+                            st.error(error_text(r))
     with actions.popover("Library", icon=":material/library_books:", width="content"):
         n_passages = sum(d["chunks"] for d in shared_docs)
         st.markdown(f"**{len(shared_docs)} document{'s' if len(shared_docs) != 1 else ''}** · {n_passages:,} passages")
@@ -460,8 +566,16 @@ if scoped:
 typed = st.chat_input(f"Ask about {corpus}…" if corpus else "Ask a question…", disabled=not configured)
 question = typed or st.session_state.pop("pending", None)
 
+# The student's OPT timeline, when they've asked for it
+if st.session_state.get("timeline"):
+    items, inputs = st.session_state.timeline
+    show_timeline(items, inputs)
+    if st.button("Close dates", icon=":material/close:", key="close_timeline"):
+        del st.session_state.timeline
+        st.rerun()
+
 # Empty state
-if not st.session_state.history and not question:
+if not st.session_state.history and not question and not st.session_state.get("timeline"):
     title = (f"Ask about {scope_name}" if scoped else
              "Ask the USCIS Policy Manual" if corpus == "the USCIS Policy Manual" else "Ask your documents")
     if scoped:
@@ -496,7 +610,7 @@ if question:
     body = {"question": question, "provider": st.session_state.get("provider"), "model": st.session_state.get("model") or None,
             "mode": st.session_state.get("mode") or "hybrid", "rerank": st.session_state.get("rerank", False),
             "top_k": st.session_state.get("top_k", 5), "stream": True,
-            "document_ids": st.session_state.scope or None}
+            "document_ids": st.session_state.scope or None, "verify": st.session_state.get("verify")}
     status_box = st.empty()
     status_box.html('<div class="typing"><i></i><i></i><i></i>&nbsp;Searching the documents</div>')
     raw: list[str] = []
@@ -515,7 +629,8 @@ if question:
                     state["sources"] = event["sources"]
                     n = len(event["sources"])
                     status_box.html(f'<div class="typing"><i></i><i></i><i></i>&nbsp;Read {n} passage'
-                                    f'{"s" if n != 1 else ""} · writing the answer</div>')
+                                    f'{"s" if n != 1 else ""} · writing the answer'
+                                    f'{" and checking it" if body["provider"] == "auto" else ""}</div>')
                 elif event["type"] == "delta":
                     if not raw:
                         status_box.empty()
@@ -537,13 +652,15 @@ if question:
         done = state["done"]
         usage, latency = done.get("usage", {}), done.get("latency", {})
         cost = usage.get("cost_usd")
-        meta = [{"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama", "groq": "Groq"}.get(body["provider"], str(body["provider"])),
+        used = done.get("provider") or body["provider"]
+        meta = [{"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama", "groq": "Groq"}.get(used, str(used)),
                 f"{latency.get('total_ms', 0) / 1000:.1f} s",
                 "free" if cost == 0 else (f"${cost:.4f}" if cost is not None else "cost unknown"),
                 f"{(usage.get('input_tokens') or 0) + (usage.get('output_tokens') or 0):,} tokens"]
         entry = {"question": question, "answer": "".join(raw), "sources": state["sources"],
                  "citations": done.get("citations", []), "idk": done.get("idk", False),
                  "truncated": done.get("truncated", False), "meta": meta,
+                 "verification": done.get("verification"), "route": done.get("route"),
                  # web search only for the shared library, never for a visitor's own (private) files
                  "can_web": not any(d.get("private") for d in scoped)}
         st.session_state.history.append(entry)

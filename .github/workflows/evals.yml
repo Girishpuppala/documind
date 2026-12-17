@@ -1,0 +1,75 @@
+# Answer-quality check: after a change to the app or the evals lands on main, start DocuMind
+# against the live database (Neon, read-only use), ask 10 real questions from the USCIS eval set
+# with Claude, grade them with an LLM judge, and fail if fewer than 80% are right.
+# About 15-20 cents per run. Needs three repository secrets (Settings → Secrets and variables →
+# Actions): NEON_DATABASE_URL, ANTHROPIC_API_KEY, OPENAI_API_KEY. Without them the job is skipped.
+name: Evals
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", "evals/**", "requirements.txt", ".github/workflows/evals.yml"]
+  workflow_dispatch:  # "Run workflow" button on the Actions tab
+
+concurrency:
+  group: evals
+  cancel-in-progress: true
+
+jobs:
+  smoke-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_SECRETS: ${{ secrets.NEON_DATABASE_URL != '' && secrets.ANTHROPIC_API_KEY != '' && secrets.OPENAI_API_KEY != '' }}
+    steps:
+      - name: Skip without secrets
+        if: env.HAS_SECRETS != 'true'
+        run: echo "::notice::Evals skipped. Add NEON_DATABASE_URL, ANTHROPIC_API_KEY and OPENAI_API_KEY as repository secrets to run them."
+      - uses: actions/checkout@v4
+        if: env.HAS_SECRETS == 'true'
+      - uses: actions/setup-python@v5
+        if: env.HAS_SECRETS == 'true'
+        with:
+          python-version: "3.13"
+          cache: pip
+      - if: env.HAS_SECRETS == 'true'
+        run: pip install -r requirements.txt
+      - name: Start the API
+        if: env.HAS_SECRETS == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DEFAULT_PROVIDER: anthropic
+          OLLAMA_ENABLED: "false"
+          EMBED_PROVIDER: openai
+          EMBED_MODEL: text-embedding-3-small
+          EMBED_DIM: "1536"
+          RERANK_PROVIDER: none
+          UPLOADS_ENABLED: "false"
+          WEB_SEARCH: "false"
+        run: |
+          nohup uvicorn app.main:app --port 8000 > api.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf localhost:8000/health && exit 0
+            sleep 2
+          done
+          cat api.log; exit 1
+      - name: Ask 10 questions and grade them
+        if: env.HAS_SECRETS == 'true'
+        run: >-
+          python evals/run_evals.py --set evals/smoke_set.jsonl --provider anthropic
+          --judge-provider anthropic --judge-model claude-haiku-5-5
+          --min-correct 0.8 --out smoke_results.md
+      - name: Report
+        if: always() && env.HAS_SECRETS == 'true'
+        run: |
+          [ -f smoke_results.md ] && cat smoke_results.md >> "$GITHUB_STEP_SUMMARY"
+          grep -E "WARNING|ERROR" api.log | tail -20 || true
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HAS_SECRETS == 'true'
+        with:
+          name: smoke-eval
+          path: |
+            smoke_results.md
+            smoke_results.jsonl

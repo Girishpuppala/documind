@@ -1,11 +1,18 @@
 # DocuMind
 
+[![Tests](https://github.com/Girishpuppala/documind/actions/workflows/tests.yml/badge.svg)](https://github.com/Girishpuppala/documind/actions/workflows/tests.yml)
+[![Evals](https://github.com/Girishpuppala/documind/actions/workflows/evals.yml/badge.svg)](https://github.com/Girishpuppala/documind/actions/workflows/evals.yml)
+
 Ask questions about a set of documents and get answers with citations, plus an eval report that measures how accurate the answers are.
 
 - **One API for three model providers:** Claude, OpenAI or Ollama (free, runs on your PC)
 - **Hybrid search:** vector (meaning) search plus BM25-style keyword search in Postgres, merged with Reciprocal Rank Fusion
 - **Understands how people ask:** shorthand like "h1b", "f1" or "i765" becomes "H-1B", "F-1" and "Form I-765", and a small model rewrites casual questions into the documents' own terms before searching
 - **Reranking (optional):** the top 20 results can be re-scored down to 5 with a local cross-encoder (FlashRank) or Cohere Rerank. It's off by default because on the USCIS manual it lowered accuracy (see [Evals](#evals))
+- **Your OPT dates:** enter your program end date and DocuMind lays out your OPT, STEM OPT, unemployment and cap-gap dates with countdowns. The dates are computed by code, not the model, and each one shows the manual's rule, quoted, with its page
+- **Self-check:** a second, fast model checks every answer sentence against the passages it cites, highlights anything the sources don't support, and lists conditions the answer left out
+- **Auto route:** answer with a free model first, keep its answer if the self-check passes, and only send the question to Claude if it fails (or the free tier is busy)
+- **Evals in CI:** every push runs the test suite; every change to the app on `main` also runs a 10-question answer-quality check against the live database and fails if accuracy drops below 80%
 - **Web search fallback:** when the manual doesn't answer, one click searches **official U.S. government sites only** (uscis.gov, state.gov, …) with Claude's web search tool. The result appears in a separate "From official websites" box with links to the exact pages, never mixed into answers from the manual
 - **Private uploads on the live site:** visitors can upload their own PDF and ask about it. Each file is visible and searchable only in that visitor's session, is capped at 5 MB / about 60 pages, and is deleted after 6 hours; nobody can change the shared manual
 - **Ask about one document:** upload a file and DocuMind switches to asking about just that file (an "Asking about" chip shows it; clear it to search everything). Small documents are read whole, so "what does it say?" or "summarize it" gets a complete answer; broad questions about big documents get passages spread across the whole document
@@ -229,6 +236,55 @@ docker compose exec api python evals/run_evals.py --provider anthropic --compare
 | Correctly said "I don't know" | It declined a question the manual can't answer |
 | Answers with citations | Share of answers that cite at least one source |
 
+## Your OPT dates
+
+International students live by OPT deadlines, and a wrong date can cost someone their status. **OPT dates** (top bar) asks for a program end date, plus optionally the OPT start or EAD end date, a STEM extension and an H-1B cap petition year. It returns a timeline:
+
+| Date | Rule | Manual page |
+|---|---|---|
+| Apply for OPT: 90 days before to 60 days after program end | `opt_window` | 479 |
+| File within 30 days of the DSO's recommendation | `dso_30` | 479 |
+| Latest OPT start date you can request: program end + 60 days | `start_60` | 471 |
+| All OPT done within 14 months of finishing study | `within_14` | 471 |
+| OPT ends (up to 12 months; estimated from the start date until you have an EAD) | `twelve_months` | 471 |
+| Unemployment limit: 90 days, or 150 with STEM | `unemployment_*` | 471, 472 |
+| Apply for STEM OPT: up to 90 days before the OPT EAD expires | `stem_window` | 479 |
+| STEM OPT: 24 months from the day after OPT ends | `stem_start` | 476 |
+| Grace period: 60 days after the last EAD | `grace_60` | 471 |
+| Cap-gap: status and work authorization extended to October 1 | `cap_gap` | 480 |
+
+**Dates by code, not by the model.** Language models are unreliable at date arithmetic, so `app/timeline.py` computes every date (month ends and leap years included) and the model isn't involved at all: it's free and instant. Each rule's quote was checked word for word against the manual's text on the cited page. Every row in the UI shows a countdown ("open now · 12 days left", "in 59 days") and opens to the quoted rule. `POST /timeline` returns the same thing as JSON.
+
+## Self-check and the Auto route
+
+**Self-check** (`app/verify.py`). After an answer is written, Claude Haiku reads it, split into numbered sentences, next to the same sources, and reports:
+
+- **unsupported sentences:** a number, date, condition or rule the sources don't contain or contradict. The UI highlights them with a dotted underline and a warning.
+- **missing conditions:** limits or exceptions the sources state that change the answer but the answer leaves out. This is the mistake the evals found open models making most.
+
+A passing answer shows "✓ Checked against its sources." The check costs about 0.05¢ and 1–2 seconds, and streamed answers still stream: the result arrives when the answer finishes. Turn it on per request with `"verify": true`, in the UI's Settings, or for everyone with `VERIFY_ANSWERS=true`. When an answer uses a visitor's private upload, its text stays out of traces.
+
+**Auto route** (`"provider": "auto"`, or "Auto" in Settings). The evals showed a free model (gpt-oss-120b on Groq) is twice as fast as Claude but leaves out conditions more often (74% vs 97% correct). Auto gets the best of both:
+
+1. Answer with the free model.
+2. Run the self-check.
+3. If it passes, that's the answer. If it finds an unsupported sentence or a missing condition, or the free tier is busy, ask Claude instead (and check that answer too).
+
+The response says which happened (`route.escalated`, `route.why`), and the UI shows it in one line, for example "The free model (Groq) was tried first; its answer missed a condition the sources state, so Claude answered."
+
+## Evals in CI
+
+Two GitHub Actions workflows (`.github/workflows/`):
+
+- **Tests** runs the full test suite (real Postgres with pgvector, fake model responses) on every push and pull request. Free.
+- **Evals** runs after a change to `app/`, `evals/` or `requirements.txt` lands on `main`, or on demand from the Actions tab. It starts the API against the live Neon database, asks the 10 questions in `evals/smoke_set.jsonl` (8 answerable, 2 not) with Claude, grades them with Claude Haiku, and **fails if fewer than 80% are right**. The report appears on the run's summary page. About 15–20¢ per run.
+
+To turn on the Evals workflow, add three repository secrets on GitHub (**Settings → Secrets and variables → Actions → New repository secret**): `NEON_DATABASE_URL`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Without them the job skips itself with a note. Locally, the same check is:
+
+```cmd
+docker compose exec api python evals/run_evals.py --set evals/smoke_set.jsonl --provider anthropic --min-correct 0.8
+```
+
 ## Web search fallback
 
 Some questions are about things the manual doesn't contain, such as current processing times, fees or visa bulletin dates. When DocuMind says "Not found in the documents," it offers a **Search official websites** button:
@@ -302,6 +358,8 @@ Everything is set in `.env`; see `.env.example` for the full list. The most impo
 | `PRIVATE_UPLOADS_PER_SESSION` / `PRIVATE_UPLOAD_TTL_HOURS` | `3` / `6` | Files a visitor can have at once, and when they're deleted |
 | `RATE_LIMIT_*` | `0` (off) | See "Cost and rate limits" |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | empty (off) | See "Tracing (Langfuse)" |
+| `VERIFY_ANSWERS` / `VERIFY_MODEL` | `false` / `claude-haiku-5-5` | Self-check every answer by default, and the model that checks |
+| `AUTO_FIRST` / `AUTO_FALLBACK` | `groq` / `anthropic` | The Auto route: which model answers first, and which takes over when the check fails |
 | `WEB_SEARCH` / `WEB_SEARCH_PER_DAY` | `true` / `0` | Web search fallback (needs Claude) and its daily cap for everyone (`0` = no extra cap) |
 | `LANGFUSE_HOST` | `https://us.cloud.langfuse.com` | Your Langfuse region's URL |
 | `MODEL_PRICES` | built in | USD per 1M tokens, `{"model": [input, output]}` |
@@ -403,6 +461,9 @@ documind/
   app/ratelimit.py       per-visitor and daily limits
   app/tracing.py         optional Langfuse traces of every question
   app/web.py             web search fallback on official sites (Claude's web search tool)
+  app/verify.py          self-check: unsupported sentences and missing conditions
+  app/timeline.py        OPT / STEM OPT / cap-gap dates, computed by code with quoted rules
+  .github/workflows/     tests on every push; answer-quality evals on main
   app/config.py          settings from .env
   app/db.py              Postgres + pgvector schema and connection pool
   app/rag/ingest.py      load, clean, chunk, embed, store (also a CLI)
@@ -412,6 +473,7 @@ documind/
   evals/uscis_eval_set.jsonl  40 USCIS questions with expected answers and pages
   evals/eval_set.jsonl   40 questions about the sample docs
   evals/run_evals.py     hit rate@5, LLM-as-judge correctness, IDK accuracy
+  evals/smoke_set.jsonl  the 10-question check CI runs
   evals/results.md       the latest eval report
   ui/streamlit_app.py    answer + clickable sources, document upload
   data/sample/           sample documents (replace with yours)

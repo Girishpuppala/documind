@@ -88,6 +88,15 @@ class Settings(BaseSettings):
     private_uploads_per_session: int = 3
     private_upload_ttl_hours: float = 6
 
+    # Self-check: a small model checks each answer against its sources (unsupported sentences, missing
+    # conditions). Needs ANTHROPIC_API_KEY. Requests can turn it on or off with "verify".
+    verify_answers: bool = False
+    verify_model: str = "claude-haiku-5-5"
+    # The "auto" route: answer with a free model first, check it, and only if the check fails (or the
+    # free model is busy) answer with the stronger one.
+    auto_first: ProviderName = "groq"
+    auto_fallback: ProviderName = "anthropic"
+
     # Web search fallback (Claude's web search tool): when the documents don't answer, the person
     # can ask DocuMind to search official U.S. government websites instead. Needs ANTHROPIC_API_KEY.
     web_search: bool = True
