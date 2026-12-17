@@ -71,3 +71,68 @@ The misses: **u22** (EB-5 TEA validity) is a retrieval miss, the 2-year rule sit
 surfaces in the top 5. **u27** (student unlawful-presence bars) lives in a footnote on page 501; without
 reranking the model still found the 180-day / 1-year bars in the general chapter. With reranking, **u06** and
 **u10** lost the passage that states the rule.
+
+## Free model: gpt-oss-120b on Groq
+
+Same 40 questions, no reranking, answers by OpenAI's open-weight gpt-oss-120b on Groq's free tier (query
+rewrite by gpt-oss-20b), graded by the same Claude Haiku judge. Paced one question a minute to stay inside the
+free tier's tokens-per-minute limit.
+
+| | **Claude Sonnet 5.5** (default) | **gpt-oss-120b on Groq** (free tier) |
+|---|---|---|
+| Overall correct (40) | **98% (39/40)** | 78% (31/40) |
+| Answer correctness (34 answerable) | **97% (33/34)** | 74% (25/34) |
+| Correctly said "I don't know" (6) | 100% (6/6) | 100% (6/6) |
+| Retrieval hit rate@5 | 91% (31/34) | 88% (30/34) |
+| Answers with citations | 100% | 100% |
+| Median latency | 6.0 s | **3.0 s** |
+| Cost per question | ~$0.015 | **$0** (free tier) |
+| Limits | your spending cap | ~1 question/min, a few dozen/day |
+
+Groq declined all 6 unanswerable questions, and retrieval was about as good, so the gap is in the answers. Most of
+its 9 misses are **incomplete** answers that leave out a key condition the passage states (u06, u09, u13, u16, u18),
+two add a wrong detail (u02, u30), one misreads a deadline (u24), and one declines (u32) when the right page wasn't
+retrieved.
+
+| ID | Question | Page hit | Correct |
+|---|---|---|---|
+| u01 | When can an F-1 student file for the STEM OPT extension? | ✅ | ✅ |
+| u02 | How long is the STEM OPT extension and how many times can a student get it? | ✅ | ❌ |
+| u03 | What happens if a student doesn't use the full STEM OPT extension? | ✅ | ✅ |
+| u04 | When does a STEM OPT extension start? | ❌ | ✅ |
+| u05 | What are the conditions for the automatic cap-gap extension for F-1 students? | ✅ | ✅ |
+| u06 | How long must an F-1 student have studied before being eligible for OPT? | ✅ | ❌ |
+| u07 | What absences from the U.S. can break continuous residence for naturalization? | ✅ | ✅ |
+| u08 | How much physical presence is required to naturalize under INA 316(a)? | ✅ | ✅ |
+| u09 | How early can the spouse of a U.S. citizen file for naturalization? | ✅ | ❌ |
+| u10 | How does the English reading test work in the naturalization interview? | ✅ | ✅ |
+| u11 | How many questions must be answered correctly on the 2008 naturalization civics test? | ✅ | ✅ |
+| u12 | What is the passing score on the 2025 Naturalization Civics Test? | ✅ | ✅ |
+| u13 | Which men are not required to register for Selective Service? | ✅ | ❌ |
+| u14 | What income level must a sponsor maintain under the Form I-864 affidavit of support? | ✅ | ✅ |
+| u15 | When must a conditional permanent resident file Form I-751? | ✅ | ✅ |
+| u16 | On what grounds does USCIS approve a fee waiver request? | ✅ | ❌ |
+| u17 | For a fee waiver based on a means-tested benefit, what if the benefit documentation is more than 12 months old? | ✅ | ✅ |
+| u18 | What is the maximum time to respond to a Request for Evidence? | ✅ | ❌ |
+| u19 | What is the maximum response time for a Notice of Intent to Deny? | ✅ | ✅ |
+| u20 | How can someone tell USCIS they have moved? | ✅ | ✅ |
+| u21 | What are the EB-5 minimum investment amounts for petitions filed on or after March 15, 2022? | ✅ | ✅ |
+| u22 | How long is a targeted employment area designation valid for EB-5? | ❌ | ✅ |
+| u23 | How long must a foreign medical graduate with a Conrad 30 J-1 waiver practice at the facility? | ✅ | ✅ |
+| u24 | When must a foreign medical graduate with a J-1 waiver start working? | ✅ | ❌ |
+| u25 | How long can a J-1 physician stay in a graduate medical education program? | ✅ | ✅ |
+| u26 | What age and residence criteria apply to DACA requestors? | ✅ | ✅ |
+| u27 | What re-entry bars can a student face for unlawful presence? | ❌ | ✅ |
+| u28 | What can a permanent resident who lost their green card abroad file to travel back? | ✅ | ✅ |
+| u29 | Does a minor in a commercial sex act need to show force, fraud or coercion to be a trafficking victim? | ✅ | ✅ |
+| u30 | Which family members of a T visa holder can get derivative status because of danger of retaliation? | ✅ | ❌ |
+| u31 | What is the maximum period of L-1 admission for managers and specialized knowledge workers? | ✅ | ✅ |
+| u32 | Within how many days must a K-1 fiance marry the petitioner? | ❌ | ❌ |
+| u33 | What conditions must a child meet to automatically acquire citizenship under INA 320? | ✅ | ✅ |
+| u34 | What can USCIS do if an applicant's medical condition prevents them from attending a later oath ceremony? | ✅ | ✅ |
+| u35 | What is the current processing time for Form I-485 at the Nebraska Service Center? | – | ✅ |
+| u36 | What is the visa appointment wait time at the U.S. consulate in Mumbai? | – | ✅ |
+| u37 | What state income tax rate do H-1B workers pay in California? | – | ✅ |
+| u38 | What GRE score do I need for a STEM master's program? | – | ✅ |
+| u39 | Who won the Super Bowl in 2024? | – | ✅ |
+| u40 | How much does it cost to rent an apartment near a USCIS field office? | – | ✅ |

@@ -948,3 +948,73 @@ def test_model_errors_are_marked_in_the_trace(client, router):
     (trace,) = fake.traces
     assert trace.ended and trace.fields["level"] == "ERROR"
     assert trace.children[-1].name == "answer" and trace.children[-1].fields["level"] == "ERROR"
+
+
+# ---- Groq ----------------------------------------------------------------------
+
+GROQ = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def test_groq_answers_for_free_and_streams_with_usage(env, router):
+    env.setenv("GROQ_API_KEY", "gsk-test")
+    env.setenv("QUERY_REWRITE", "true")
+    get_settings.cache_clear()
+    seen = []
+
+    def groq(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        assert request.headers["authorization"] == "Bearer gsk-test"
+        if body.get("stream"):
+            chunks = [{"choices": [{"delta": {"content": "Backups run "}, "finish_reason": None}]},
+                      {"choices": [{"delta": {"content": "every 6 hours [1]."}, "finish_reason": "stop"}],
+                       "x_groq": {"usage": {"prompt_tokens": 900, "completion_tokens": 9}}}]
+            text = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+            return respx.MockResponse(200, text=text, headers={"content-type": "text/event-stream"})
+        return respx.MockResponse(200, json={"model": body["model"], "usage": {"prompt_tokens": 900, "completion_tokens": 9},
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Backups run every 6 hours 【1†L3-L4】."}}]})
+
+    router.post(GROQ).mock(side_effect=groq)
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        assert "groq" in [p["name"] for p in c.get("/providers").json() if p["configured"]]
+        body = c.post("/ask", json={"question": "how often are backups?", "provider": "groq"}).json()
+        assert body["provider"] == "groq" and body["model"] == "openai/gpt-oss-120b"
+        # rewrite + answer, both on the free tier
+        assert body["usage"] == {"input_tokens": 1800, "output_tokens": 18, "cost_usd": 0.0}
+        assert body["citations"] and body["idk"] is False
+        assert body["answer"] == "Backups run every 6 hours [1]."  # gpt-oss citation style normalized
+        r = c.post("/ask", json={"question": "how often are backups?", "provider": "groq", "stream": True})
+        done = [json.loads(l[5:]) for l in r.text.splitlines() if l.startswith("data: {") and '"done"' in l][-1]
+        assert done["usage"]["input_tokens"] == 1800 and done["usage"]["output_tokens"] == 18
+    assert "stream_options" not in seen[-1]  # Groq reports streaming usage in x_groq instead
+    assert seen[0]["model"] == "openai/gpt-oss-20b"  # the small model rewrites the question
+
+
+def test_gpt_oss_citations_are_normalized():
+    from app.rag.answer import normalize_citations
+    assert normalize_citations("90 days【2†L13-L16】 and 30 days【1, 3】 [4]") == "90 days[2] and 30 days[1, 3] [4]"
+
+
+def test_groq_tools_and_busy_free_tier(env, router):
+    env.setenv("GROQ_API_KEY", "gsk-test")
+    get_settings.cache_clear()
+    replies = iter([
+        {"model": "llama-3.3-70b-versatile", "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+         "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [
+             {"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": '{"expression": "6*7"}'}}]}}]},
+        {"model": "llama-3.3-70b-versatile", "usage": {"prompt_tokens": 70, "completion_tokens": 5},
+         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "42"}}]},
+    ])
+    route = router.post(GROQ).mock(side_effect=lambda req: respx.MockResponse(200, json=next(replies)))
+    from app.main import app
+    with TestClient(app) as c:
+        r = c.post("/chat", json={"provider": "groq", "use_tools": True,
+                                  "messages": [{"role": "user", "content": "6 times 7?"}]})
+        assert r.status_code == 200 and r.json()["content"] == "42", r.text
+        assert r.json()["tool_calls"][0]["result"] == "42"
+        route.side_effect = lambda req: respx.MockResponse(429, json={"error": {"message": "Rate limit reached for model"}})
+        r = c.post("/chat", json={"provider": "groq", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 429 and r.headers["Retry-After"] == "30"
+    assert "try again in a minute" in r.json()["error"]["message"]

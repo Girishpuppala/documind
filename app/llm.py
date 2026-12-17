@@ -184,7 +184,7 @@ class OpenAILLM(LLM):
         data = await _post_json(self.client, self.name, self._url, self._payload(req, False), self._headers)
         choice = data["choices"][0]
         u = data.get("usage") or {}
-        return ChatResponse(provider="openai", model=data.get("model", self.model_for(req)),
+        return ChatResponse(provider=self.name, model=data.get("model", self.model_for(req)),
                             content=choice["message"].get("content") or "",
                             finish_reason=choice.get("finish_reason"),
                             usage=Usage(input_tokens=u.get("prompt_tokens"), output_tokens=u.get("completion_tokens")))
@@ -199,15 +199,47 @@ class OpenAILLM(LLM):
             if data == "[DONE]":
                 break
             event = json.loads(data)
-            if event.get("usage"):
-                usage = Usage(input_tokens=event["usage"].get("prompt_tokens"),
-                              output_tokens=event["usage"].get("completion_tokens"))
+            u = event.get("usage") or (event.get("x_groq") or {}).get("usage")  # Groq reports it here
+            if u:
+                usage = Usage(input_tokens=u.get("prompt_tokens"), output_tokens=u.get("completion_tokens"))
             for choice in event.get("choices", []):
                 text = (choice.get("delta") or {}).get("content")
                 if text:
                     yield StreamChunk(delta=text)
                 finish = choice.get("finish_reason") or finish
         yield StreamChunk(done=True, finish_reason=finish, usage=usage)
+
+
+class GroqLLM(OpenAILLM):
+    """Groq: open models (Llama, gpt-oss) on fast hardware, through an OpenAI-compatible API.
+    The free tier needs no card; it's capped by requests and tokens per minute and per day."""
+
+    name = "groq"
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.s.groq_api_key)
+
+    @property
+    def default_model(self) -> str:
+        return self.s.groq_default_model
+
+    @property
+    def setup_hint(self) -> str:
+        return "set GROQ_API_KEY"
+
+    @property
+    def _url(self) -> str:
+        return self.s.groq_base_url.rstrip("/") + "/chat/completions"
+
+    @property
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.s.groq_api_key}"}
+
+    def _payload(self, req: ChatRequest, stream: bool) -> dict:
+        p = super()._payload(req, stream)
+        p.pop("stream_options", None)  # Groq puts streaming usage in x_groq.usage
+        return p
 
 
 class AnthropicLLM(LLM):
@@ -380,6 +412,7 @@ def build_llms(client: httpx.AsyncClient, settings: Settings) -> dict[str, LLM]:
         "anthropic": AnthropicLLM(client, settings),
         "openai": OpenAILLM(client, settings),
         "ollama": OllamaLLM(client, settings),
+        "groq": GroqLLM(client, settings),
     }
 
 

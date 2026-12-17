@@ -16,6 +16,8 @@ services:
         sync: false
       - key: OPENAI_API_KEY        # used for embeddings (Ollama doesn't run on Render)
         sync: false
+      - key: GROQ_API_KEY          # optional: free answers with open models (set DEFAULT_PROVIDER=groq)
+        sync: false
       - key: LANGFUSE_PUBLIC_KEY   # optional: leave empty to turn tracing off
         sync: false
       - key: LANGFUSE_SECRET_KEY

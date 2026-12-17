@@ -95,7 +95,21 @@ ANTHROPIC_API_KEY=sk-ant-...
 DEFAULT_PROVIDER=anthropic
 ```
 
-Pick the provider in the UI sidebar, or pass `"provider"` in API requests. These APIs are paid per use and billed separately from ChatGPT/Claude subscriptions. Embeddings stay on Ollama unless you change `EMBED_PROVIDER`.
+Pick the provider in the UI's Settings menu, or pass `"provider"` in API requests. These APIs are paid per use and billed separately from ChatGPT/Claude subscriptions. Embeddings stay on Ollama unless you change `EMBED_PROVIDER`.
+
+### Groq (free tier)
+
+[Groq](https://console.groq.com) runs open models very fast through an OpenAI-compatible API, and its free tier needs no card:
+
+```
+GROQ_API_KEY=gsk_...
+DEFAULT_PROVIDER=groq            # optional: make it the default
+GROQ_DEFAULT_MODEL=openai/gpt-oss-120b
+```
+
+DocuMind answers with OpenAI's open-weight **gpt-oss-120b** and rewrites questions with the smaller **gpt-oss-20b** (a separate rate-limit bucket). Which models a Groq account can use varies (on mine, the Llama models weren't available), so `GROQ_DEFAULT_MODEL` lets you pick another. gpt-oss cites sources as `【2†L13-L16】`, so DocuMind turns that into `[2]`.
+
+Answers cost $0 on the free tier and are fast (about 1.5 s end to end versus about 6 s with Claude). Set `GROQ_FREE_TIER=false` and `MODEL_PRICES` on a paid plan. The catch is the free tier's tokens-per-minute and per-day limits: each question sends about 3–5K tokens of sources, so expect roughly one question a minute and a few dozen a day. When the limit is hit, DocuMind says "the model is busy, try again in a minute" instead of failing. Embeddings stay on OpenAI or Ollama (Groq doesn't offer them).
 
 ## API
 
@@ -173,6 +187,21 @@ Answers by Claude Sonnet 5.5, graded by Claude Haiku 5.5 (LLM-as-judge). Full pe
 | Avg cost per question | $0.0145 | $0.0139 | **$0.0149** | $0.0141 |
 
 \* One "before" answer couldn't be graded, so it's out of 33.
+
+**Free model comparison.** The same 40 questions on OpenAI's open-weight gpt-oss-120b, running on Groq's free tier:
+
+| | **Claude Sonnet 5.5** (default) | **gpt-oss-120b on Groq** (free tier) |
+|---|---|---|
+| Overall correct (40) | **98% (39/40)** | 78% (31/40) |
+| Answer correctness (34 answerable) | **97% (33/34)** | 74% (25/34) |
+| Correctly said "I don't know" (6) | 100% (6/6) | 100% (6/6) |
+| Retrieval hit rate@5 | 91% (31/34) | 88% (30/34) |
+| Answers with citations | 100% | 100% |
+| Median latency | 6.0 s | **3.0 s** |
+| Cost per question | ~$0.015 | **$0** (free tier) |
+| Limits | your spending cap | ~1 question/min, a few dozen/day |
+
+Groq is twice as fast and free, and it declines just as reliably, but its answers more often leave out a condition the source states (74% vs 97% correct). For a Q&A tool about immigration rules, a missing condition is the costly kind of mistake, so Claude stays the default and Groq is an option for anyone who wants $0 answers. Details in [evals/results.md](evals/results.md#free-model-gpt-oss-120b-on-groq).
 
 **What the evals caught.** The first run exposed two bugs, both fixed in the "after" columns:
 

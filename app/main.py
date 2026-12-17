@@ -25,7 +25,7 @@ from app.config import ProviderName, Settings, get_settings
 from app.costs import with_cost
 from app.db import init_db
 from app.llm import LLM, ChatRequest, ChatResponse, Embedder, ProviderError, StreamChunk, Usage, build_llms
-from app.rag.answer import IDK_ANSWER, build_messages, extract_citations, is_idk
+from app.rag.answer import IDK_ANSWER, build_messages, extract_citations, is_idk, normalize_citations
 from app.tracing import Observation, Tracer, usage_fields
 from app.rag.ingest import SUPPORTED, ingest_bytes
 from app.rag.rerank import build_reranker
@@ -98,6 +98,10 @@ def require_uploads(s: Settings = Depends(get_settings)) -> None:
 
 @app.exception_handler(ProviderError)
 async def provider_error_handler(_: Request, e: ProviderError):
+    if e.status_code == 429:  # the model provider's own limit (e.g. a free tier), not DocuMind's
+        return JSONResponse(status_code=429, headers={"Retry-After": "30"}, content={"error": {
+            "provider": e.provider, "message": "The model is busy right now (its usage limit was reached). "
+                                               "Please try again in a minute.", "detail": e.message}})
     return JSONResponse(status_code=e.status_code, content={"error": {"provider": e.provider, "message": e.message}})
 
 
@@ -317,6 +321,7 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         trace.fail(f"{e.provider}: {e.message}")
 
     def finish(answer: str, usage: Usage, model: str, t2: float, finish_reason: str | None = None) -> dict:
+        answer = normalize_citations(answer)
         # No sources means no answer call, so only the query rewrite (if any) was spent.
         usage = with_cost(llm.name, model, usage, s) if sources else Usage(input_tokens=0, output_tokens=0,
                                                                            cost_usd=0.0)
@@ -362,7 +367,8 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         except ProviderError as e:
             failed(e)
             raise
-        return AskResponse(answer=resp.content, sources=sources, provider=llm.name, model=resp.model,
+        return AskResponse(answer=normalize_citations(resp.content), sources=sources, provider=llm.name,
+                           model=resp.model,
                            retrieval=retrieval_info,
                            **finish(resp.content, resp.usage, resp.model, time.perf_counter(), resp.finish_reason))
 

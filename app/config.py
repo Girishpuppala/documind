@@ -1,15 +1,16 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ProviderName = Literal["anthropic", "openai", "ollama"]
+ProviderName = Literal["anthropic", "openai", "ollama", "groq"]
 
 
 class Settings(BaseSettings):
     """All configuration comes from environment variables or a .env file."""
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", populate_by_name=True)
 
     # API
     documind_api_key: str | None = None  # if set, clients send "Authorization: Bearer <key>"
@@ -30,6 +31,12 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_default_model: str = "gpt-5.6-sol"
+
+    # Groq: fast hosted open models through an OpenAI-compatible API, with a free tier (no card).
+    groq_api_key: str | None = None
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_default_model: str = "openai/gpt-oss-120b"
+    groq_free_tier: bool = True  # free tier: requests cost $0. Set false (and MODEL_PRICES) on a paid plan
 
     ollama_base_url: str = "http://ollama:11434"
     ollama_default_model: str = "llama3.2"
@@ -60,7 +67,7 @@ class Settings(BaseSettings):
     whole_doc_chunks: int = 20
     overview_chunks: int = 10
     answer_max_tokens: int = 1500
-    rewrite_models: dict[str, str] = {"anthropic": "claude-haiku-5-5"}  # others use their default model
+    rewrite_models: dict[str, str] = {"anthropic": "claude-haiku-5-5", "groq": "openai/gpt-oss-20b"}  # others use their default model
 
     # Reranking: flashrank = local cross-encoder (free, CPU), cohere = Cohere Rerank API, none
     rerank_provider: Literal["flashrank", "cohere", "none"] = "flashrank"
@@ -77,7 +84,8 @@ class Settings(BaseSettings):
     # account is in: US https://us.cloud.langfuse.com, EU https://cloud.langfuse.com, or your own.
     langfuse_public_key: str | None = None
     langfuse_secret_key: str | None = None
-    langfuse_host: str = "https://us.cloud.langfuse.com"
+    langfuse_host: str = Field("https://us.cloud.langfuse.com",  # Langfuse's own docs call it LANGFUSE_BASE_URL
+                               validation_alias=AliasChoices("LANGFUSE_HOST", "LANGFUSE_BASE_URL", "langfuse_host"))
     langfuse_environment: str = "local"  # shows up in Langfuse, e.g. "local" vs "production"
 
     # Rate limiting (0 = off). Turn these on for a public deployment: every question costs money.

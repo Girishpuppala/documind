@@ -184,6 +184,8 @@ def hide_markers(chunks):
 
 def with_chips(answer: str, n_sources: int, key: str) -> str:
     """[2] -> a small numbered chip that jumps to source 2. Raw HTML from the model is escaped."""
+    # Some models (e.g. gpt-oss) cite as 【2†L13-L16】: show those as [2] too
+    answer = re.sub(r"【\s*(\d+(?:\s*[,;]\s*\d+)*)\s*(?:†[^】]*)?】", r"[\1]", answer)
     safe = answer.replace("<", "&lt;")
 
     def repl(m: re.Match) -> str:
@@ -298,7 +300,8 @@ with st.container(key="topbar"):
         st.rerun()
     with actions.popover("Settings", icon=":material/tune:", width="content"):
         names = [p["name"] for p in configured] or ["(none)"]
-        labels = {"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama (local, free)", "(none)": "No model set up"}
+        labels = {"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama (local, free)", "groq": "Groq (free)",
+                  "(none)": "No model set up"}
         st.selectbox("Model", names, key="provider", format_func=lambda n: labels.get(n, n),
                      index=names.index("anthropic") if "anthropic" in names else 0)
         default_model = next((p["default_model"] for p in providers if p["name"] == st.session_state.provider), "")
@@ -439,7 +442,7 @@ if question:
         done = state["done"]
         usage, latency = done.get("usage", {}), done.get("latency", {})
         cost = usage.get("cost_usd")
-        meta = [{"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama"}.get(body["provider"], str(body["provider"])),
+        meta = [{"anthropic": "Claude", "openai": "OpenAI", "ollama": "Ollama", "groq": "Groq"}.get(body["provider"], str(body["provider"])),
                 f"{latency.get('total_ms', 0) / 1000:.1f} s",
                 "free" if cost == 0 else (f"${cost:.4f}" if cost is not None else "cost unknown"),
                 f"{(usage.get('input_tokens') or 0) + (usage.get('output_tokens') or 0):,} tokens"]

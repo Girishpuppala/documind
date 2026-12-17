@@ -15,7 +15,7 @@ def price_for(model: str, settings: Settings) -> list[float] | None:
 
 def cost_usd(provider: str, model: str, usage: Usage, settings: Settings) -> float | None:
     """Cost of one request, or None when the model's price isn't known."""
-    if provider == "ollama":
+    if provider == "ollama" or (provider == "groq" and settings.groq_free_tier):
         return 0.0
     price = price_for(model, settings)
     if price is None or usage.input_tokens is None:

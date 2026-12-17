@@ -198,7 +198,7 @@ async def _ollama(llm: LLM, req: ChatRequest, calls: list[ToolCall], usage: Usag
     raise ProviderError(llm.name, f"the model kept calling tools after {MAX_TOOL_STEPS} steps", 502)
 
 
-_ADAPTERS = {"anthropic": _anthropic, "openai": _openai, "ollama": _ollama}
+_ADAPTERS = {"anthropic": _anthropic, "openai": _openai, "ollama": _ollama, "groq": _openai}
 
 
 async def chat_with_tools(llm: LLM, req: ChatRequest) -> tuple[ChatResponse, list[ToolCall]]:

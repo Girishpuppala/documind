@@ -61,6 +61,14 @@ def build_messages(question: str, hits: list[Hit], note: str = "") -> list[Messa
     return [Message(role="system", content=SYSTEM_PROMPT), Message(role="user", content=user)]
 
 
+_OSS_CITE = re.compile(r"【\s*(\d+(?:\s*[,;]\s*\d+)*)\s*(?:†[^】]*)?】")
+
+
+def normalize_citations(answer: str) -> str:
+    """Some models (e.g. OpenAI's gpt-oss) cite as 【2†L13-L16】 instead of [2]: turn those into [2]."""
+    return _OSS_CITE.sub(lambda m: f"[{m.group(1)}]", answer)
+
+
 def extract_citations(answer: str, n_sources: int) -> tuple[list[int], list[int]]:
     """(valid source numbers in order of first use, numbers that point to no source)."""
     valid: list[int] = []

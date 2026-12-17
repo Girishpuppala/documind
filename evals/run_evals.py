@@ -77,6 +77,17 @@ def load_set(path: Path) -> list[dict]:
     return items
 
 
+def post_with_retry(client: httpx.Client, url: str, body: dict, tries: int = 6) -> httpx.Response:
+    """POST, waiting and retrying when a free tier says "too many requests" (429)."""
+    for attempt in range(tries):
+        r = client.post(url, json=body)
+        if r.status_code != 429 or attempt == tries - 1:
+            return r
+        wait = r.headers.get("Retry-After")
+        time.sleep(min(float(wait), 120) if wait and wait.replace(".", "", 1).isdigit() else 15 * (attempt + 1))
+    return r
+
+
 def judge(client: httpx.Client, api: str, provider: str | None, model: str | None,
           question: str, expected: str, answer: str) -> tuple[bool | None, str]:
     body = {"messages": [{"role": "user", "content": JUDGE_PROMPT.format(
@@ -85,7 +96,7 @@ def judge(client: httpx.Client, api: str, provider: str | None, model: str | Non
         body["provider"] = provider
     if model:
         body["model"] = model
-    r = client.post(f"{api}/chat", json=body)
+    r = post_with_retry(client, f"{api}/chat", body)
     r.raise_for_status()
     text = r.json()["content"]
     m = re.search(r"\{.*\}", text, re.S)
@@ -127,7 +138,7 @@ def run_one(client: httpx.Client, args, item: dict, config: str, rerank: bool) -
     if args.model:
         body["model"] = args.model
     try:
-        r = client.post(f"{args.api}/ask", json=body)
+        r = post_with_retry(client, f"{args.api}/ask", body)
         r.raise_for_status()
         data = r.json()
     except httpx.HTTPStatusError as e:
@@ -210,9 +221,9 @@ def markdown(configs: dict[str, list[Result]], args) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run DocuMind evals against the API")
     ap.add_argument("--api", default="http://localhost:8000", help="DocuMind API URL")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama"], help="answering model provider")
+    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "groq"], help="answering model provider")
     ap.add_argument("--model", help="answering model (default: provider default)")
-    ap.add_argument("--judge-provider", choices=["anthropic", "openai", "ollama"],
+    ap.add_argument("--judge-provider", choices=["anthropic", "openai", "ollama", "groq"],
                     help="judge provider (default: same as --provider)")
     ap.add_argument("--judge-model", help="judge model")
     ap.add_argument("--set", type=Path, default=HERE / "uscis_eval_set.jsonl", help="eval set file")
@@ -222,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-rerank", action="store_true", help=argparse.SUPPRESS)  # the default now; kept for old commands
     ap.add_argument("--limit", type=int, help="only the first N questions")
     ap.add_argument("--api-key", help="DOCUMIND_API_KEY, if the API requires one")
+    ap.add_argument("--delay", type=float, default=0,
+                    help="seconds to wait between questions (free tiers like Groq's limit tokens per minute)")
     args = ap.parse_args(argv)
 
     items = load_set(args.set)[: args.limit]
@@ -243,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
                 status = "ERROR" if r.error else ("ok " if r.correct else "MISS" if r.correct is False else "?  ")
                 print(f"[{i:2}/{len(items)}] {status} {item['id']} {item['question'][:70]}")
                 out.append(r)
+                if args.delay and i < len(items):
+                    time.sleep(args.delay)
             configs[name] = out
 
     report = markdown(configs, args)
