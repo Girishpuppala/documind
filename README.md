@@ -12,6 +12,7 @@ Ask questions about a set of documents and get answers with citations, plus an e
 - **Evals:** 40 questions about the USCIS Policy Manual, each checked against the page that states the answer. **98% overall correct, 33 of 34 answerable questions right and 6 of 6 unanswerable ones declined**, at about 1.5¢ and 6 seconds per answer
 - **Tool calling:** `/chat` can use a calculator and today's date, with a hand-written tool loop for all three providers
 - **Cost and rate limits:** every answer reports tokens, cost in dollars and latency, and public deployments are protected by per-visitor and daily limits
+- **Tracing (Langfuse):** each question becomes a trace of its steps (query rewrite, search, answer), each with its model, tokens, cost and timing
 - **Clean chat UI** (Streamlit): starter questions, numbered citation chips, source cards that open to the passage with the key sentence highlighted, and settings tucked into menus
 - Postgres + pgvector, Docker, and a one-click Render deploy
 
@@ -197,6 +198,35 @@ docker compose exec api python evals/run_evals.py --provider anthropic --compare
 | Correctly said "I don't know" | It declined a question the manual can't answer |
 | Answers with citations | Share of answers that cite at least one source |
 
+## Tracing (Langfuse)
+
+With Langfuse keys set, every `/ask` becomes one trace, so you can open any question and see what happened:
+
+```
+ask                 the question, the answer, total cost and latency, "I don't know" or not
+├── query-rewrite   Claude Haiku: the search queries it wrote, tokens, cost, time
+├── retrieval       the pages and sections that were found, time
+└── answer          Claude Sonnet: the full prompt with sources, the answer, tokens, cost, time
+```
+
+Failed model calls are marked as errors. Tracing is optional: without keys it's off, and if Langfuse is unreachable answers still work (the error is logged once).
+
+**Set it up (free):**
+
+1. Sign up at [langfuse.com](https://langfuse.com) and pick the **US** region (or EU), then create a project. The free Hobby plan covers 50k units a month; each question uses about 5, so roughly 10,000 questions.
+2. In the project, go to **Settings → API Keys** and create a key pair.
+3. Add them to `.env`, and on Render to the `documind-api` service's environment:
+
+```
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_HOST=https://us.cloud.langfuse.com
+```
+
+4. `docker compose up -d --build`, ask a question, and open **Tracing** in Langfuse. Local runs are tagged `local` and Render runs `production` (`LANGFUSE_ENVIRONMENT`).
+
+Traces contain visitors' questions and the answers, so treat the Langfuse project as private.
+
 ## Configuration
 
 Everything is set in `.env`; see `.env.example` for the full list. The most important settings:
@@ -216,6 +246,8 @@ Everything is set in `.env`; see `.env.example` for the full list. The most impo
 | `DOCUMIND_API_KEY` | empty | When set, the API requires `Authorization: Bearer <key>` |
 | `UPLOADS_ENABLED` | `true` | Turn off on a public deployment |
 | `RATE_LIMIT_*` | `0` (off) | See "Cost and rate limits" |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | empty (off) | See "Tracing (Langfuse)" |
+| `LANGFUSE_HOST` | `https://us.cloud.langfuse.com` | Your Langfuse region's URL |
 | `MODEL_PRICES` | built in | USD per 1M tokens, `{"model": [input, output]}` |
 
 ## Design choices
@@ -313,21 +345,20 @@ documind/
   app/tools.py           calculator + date tools and the hand-written tool loop
   app/costs.py           tokens -> dollars
   app/ratelimit.py       per-visitor and daily limits
+  app/tracing.py         optional Langfuse traces of every question
   app/config.py          settings from .env
   app/db.py              Postgres + pgvector schema and connection pool
   app/rag/ingest.py      load, clean, chunk, embed, store (also a CLI)
   app/rag/retrieve.py    vector + keyword search, fusion
   app/rag/rerank.py      FlashRank / Cohere rerankers
   app/rag/answer.py      grounded prompt, citation parsing, "I don't know" detection
-  evals/eval_set.jsonl   40 questions with expected answers
+  evals/uscis_eval_set.jsonl  40 USCIS questions with expected answers and pages
+  evals/eval_set.jsonl   40 questions about the sample docs
   evals/run_evals.py     hit rate@5, LLM-as-judge correctness, IDK accuracy
+  evals/results.md       the latest eval report
   ui/streamlit_app.py    answer + clickable sources, document upload
   data/sample/           sample documents (replace with yours)
   tests/                 end-to-end tests against real Postgres
   Dockerfile, docker-compose.yml, start.sh
   render.yaml            Render Blueprint: API + UI as free web services
 ```
-
-## Not built yet (from the project plan)
-
-- Langfuse tracing (week 4). Tokens, cost and latency are already logged and returned on every request

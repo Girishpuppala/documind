@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     max_upload_mb: int = 25
     uploads_enabled: bool = True  # turn off on a public deployment so strangers can't add documents
 
+    # Langfuse tracing: off unless both keys are set. Use the URL of the region your Langfuse
+    # account is in: US https://us.cloud.langfuse.com, EU https://cloud.langfuse.com, or your own.
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_host: str = "https://us.cloud.langfuse.com"
+    langfuse_environment: str = "local"  # shows up in Langfuse, e.g. "local" vs "production"
+
     # Rate limiting (0 = off). Turn these on for a public deployment: every question costs money.
     rate_limit_per_minute: int = 0  # per visitor (IP address)
     rate_limit_per_day: int = 0  # per visitor

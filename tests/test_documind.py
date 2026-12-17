@@ -844,3 +844,107 @@ def test_unknown_document_id_answers_idk(client, router):
     chat = mock_chat(router, "should not be called")
     body = client.post("/ask", json={"question": "anything", "document_ids": [99999]}).json()
     assert body["idk"] is True and not chat.called
+
+
+# ---- Langfuse tracing ----------------------------------------------------------
+
+class FakeObs:
+    """Stands in for a Langfuse span/generation: records what DocuMind sends."""
+
+    def __init__(self, name, as_type, **fields):
+        self.name, self.as_type, self.fields, self.children, self.ended = name, as_type, dict(fields), [], False
+
+    def start_observation(self, *, name, as_type="span", **fields):
+        child = FakeObs(name, as_type, **fields)
+        self.children.append(child)
+        return child
+
+    def update(self, **fields):
+        self.fields.update(fields)
+
+    def end(self, **_):
+        self.ended = True
+
+
+class FakeLangfuse:
+    def __init__(self, broken=False):
+        self.traces, self.broken = [], broken
+
+    def start_observation(self, *, name, as_type="span", **fields):
+        if self.broken:
+            raise RuntimeError("langfuse is down")
+        t = FakeObs(name, as_type, **fields)
+        self.traces.append(t)
+        return t
+
+    def shutdown(self):
+        pass
+
+
+def test_tracing_is_off_without_keys(env):
+    from app.tracing import Tracer
+    t = Tracer(get_settings())
+    assert not t.enabled
+    obs = t.trace("ask", input="q")  # every call is a harmless no-op
+    obs.child("answer", "generation").end(output="a")
+    obs.fail("x")
+
+
+def test_ask_is_traced_step_by_step(env, router):
+    env.setenv("QUERY_REWRITE", "true")
+    env.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    get_settings.cache_clear()
+
+    def anthropic(request):
+        body = json.loads(request.content)
+        if body["model"] == "claude-haiku-5-5":
+            return respx.MockResponse(200, json={"model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                "usage": {"input_tokens": 200, "output_tokens": 30},
+                "content": [{"type": "text", "text": '{"queries": ["data backup frequency retention"]}'}]})
+        return respx.MockResponse(200, json={"model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 50},
+            "content": [{"type": "text", "text": "Backups run every 6 hours [1]."}]})
+
+    router.post("https://api.anthropic.com/v1/messages").mock(side_effect=anthropic)
+    from app.main import app
+    with TestClient(app) as c:
+        upload_samples(c)
+        fake = FakeLangfuse()
+        c.app.state.tracer.client = fake
+        r = c.post("/ask", json={"question": "how often r snapshots", "provider": "anthropic"})
+    assert r.status_code == 200, r.text
+    (trace,) = fake.traces
+    assert trace.name == "ask" and trace.ended and trace.fields["input"]["question"] == "how often r snapshots"
+    assert [ch.name for ch in trace.children] == ["query-rewrite", "retrieval", "answer"]
+    rewrite, retrieval, answer = trace.children
+    assert rewrite.as_type == answer.as_type == "generation" and retrieval.as_type == "retriever"
+    assert all(ch.ended for ch in trace.children)
+    assert rewrite.fields["output"] == ["data backup frequency retention"]
+    assert rewrite.fields["model"] == "claude-haiku-5-5"
+    assert rewrite.fields["usage_details"] == {"input": 200, "output": 30}
+    assert answer.fields["model"] == "claude-sonnet-5-5"
+    assert answer.fields["usage_details"] == {"input": 1000, "output": 50}
+    assert answer.fields["cost_details"]["total"] == round(1000 * 2 / 1e6 + 50 * 10 / 1e6, 6)
+    assert len(retrieval.fields["output"]) == 5 and retrieval.fields["output"][0]["source"]
+    assert trace.fields["output"]["idk"] is False
+    assert trace.fields["metadata"]["cost_usd"] == r.json()["usage"]["cost_usd"]  # rewrite + answer
+
+
+def test_tracing_failures_never_break_answers(client, router):
+    upload_samples(client)
+    client.app.state.tracer.client = FakeLangfuse(broken=True)
+    mock_chat(router, "Annual plans can be refunded within 30 days [1].")
+    assert client.post("/ask", json={"question": "refund on annual plan?"}).status_code == 200
+    r = client.post("/ask", json={"question": "refund on annual plan?", "stream": True})
+    assert r.status_code == 200 and "[DONE]" in r.text
+
+
+def test_model_errors_are_marked_in_the_trace(client, router):
+    upload_samples(client)
+    fake = FakeLangfuse()
+    client.app.state.tracer.client = fake
+    router.post(f"{OLLAMA}/api/chat").respond(500, json={"error": "model crashed"})
+    assert client.post("/ask", json={"question": "refund on annual plan?"}).status_code >= 500
+    (trace,) = fake.traces
+    assert trace.ended and trace.fields["level"] == "ERROR"
+    assert trace.children[-1].name == "answer" and trace.children[-1].fields["level"] == "ERROR"

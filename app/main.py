@@ -26,6 +26,7 @@ from app.costs import with_cost
 from app.db import init_db
 from app.llm import LLM, ChatRequest, ChatResponse, Embedder, ProviderError, StreamChunk, Usage, build_llms
 from app.rag.answer import IDK_ANSWER, build_messages, extract_citations, is_idk
+from app.tracing import Observation, Tracer, usage_fields
 from app.rag.ingest import SUPPORTED, ingest_bytes
 from app.rag.rerank import build_reranker
 from app.rag.query import rewrite_queries
@@ -53,12 +54,14 @@ async def lifespan(app: FastAPI):
         app.state.embedder = embedder
         app.state.retriever = Retriever(pool, embedder, build_reranker(client, s), s)
         app.state.limiter = RateLimiter(s.rate_limit_per_minute, s.rate_limit_per_day, s.rate_limit_global_per_day)
+        app.state.tracer = Tracer(s)
         logger.info("ready: providers=%s embed=%s/%s rerank=%s",
                     [n for n, p in app.state.llms.items() if p.configured], s.embed_provider, s.embed_model,
                     s.rerank_provider)
         try:
             yield
         finally:
+            app.state.tracer.shutdown()
             await pool.close()
 
 
@@ -271,6 +274,9 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
     retriever: Retriever = request.app.state.retriever
     queries, rewrite_usage, rewrite_model = [], Usage(), None
     doc_ids = req.document_ids or None
+    trace = request.app.state.tracer.trace(
+        "ask", input={"question": req.question, "document_ids": doc_ids},
+        metadata={"provider": llm.name, "mode": req.mode, "rerank": req.rerank, "stream": req.stream})
     # Asking about specific documents: small ones are read whole, broad questions get an overview.
     plan = await retriever.document_overview(doc_ids, req.question) if doc_ids else None
     if plan is not None:
@@ -278,9 +284,14 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
     else:
         scope = "search"
         if s.query_rewrite and await retriever.has_chunks():  # nothing loaded: nothing to search for
+            rw = trace.child("query-rewrite", "generation", input=req.question)
             queries, rewrite_usage, rewrite_model = await rewrite_queries(llm, req.question, s)
+            rw.end(output=queries, model=rewrite_model,
+                   **usage_fields(with_cost(llm.name, rewrite_model, rewrite_usage, s)))
+        found = trace.child("retrieval", "retriever", input={"queries": [req.question, *queries]})
         hits = await retriever.search(req.question, req.top_k, req.mode, req.rerank, extra_queries=queries,
                                       document_ids=doc_ids)
+        found.end(output=[{"page": h.page, "section": h.section, "source": h.source} for h in hits])
     t1 = time.perf_counter()
     sources = to_sources(hits)
     retrieval_info = {"mode": req.mode, "reranker": retriever.reranker.name if req.rerank else "none",
@@ -293,10 +304,23 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
     chat_req = ChatRequest(provider=llm.name, model=req.model, messages=build_messages(req.question, hits, note),
                            temperature=req.temperature, max_tokens=req.max_tokens or s.answer_max_tokens)
 
+    answer_obs = Observation()  # the answer call's trace step, started just before the model is called
+
+    def start_answer() -> None:
+        nonlocal answer_obs
+        answer_obs = trace.child("answer", "generation", input=[m.model_dump() for m in chat_req.messages],
+                                 model=req.model or llm.default_model,
+                                 model_parameters={"max_tokens": chat_req.max_tokens})
+
+    def failed(e: ProviderError) -> None:
+        answer_obs.fail(e.message)
+        trace.fail(f"{e.provider}: {e.message}")
+
     def finish(answer: str, usage: Usage, model: str, t2: float, finish_reason: str | None = None) -> dict:
         # No sources means no answer call, so only the query rewrite (if any) was spent.
         usage = with_cost(llm.name, model, usage, s) if sources else Usage(input_tokens=0, output_tokens=0,
                                                                            cost_usd=0.0)
+        answer_obs.end(output=answer, model=model, **usage_fields(usage))
         if rewrite_model and rewrite_usage.input_tokens is not None:
             extra = with_cost(llm.name, rewrite_model, rewrite_usage, s)
             usage = Usage(input_tokens=(usage.input_tokens or 0) + (extra.input_tokens or 0),
@@ -309,8 +333,13 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         logger.info("ask provider=%s model=%s sources=%d cited=%s tokens_in=%s tokens_out=%s cost_usd=%s "
                     "latency_ms=%s", llm.name, model, len(sources), valid, usage.input_tokens,
                     usage.output_tokens, usage.cost_usd, latency.total_ms)
+        idk = is_idk(answer, len(valid)) or not sources
+        trace.end(output={"answer": answer, "idk": idk, "cited_pages": [sources[n - 1].page for n in valid]},
+                  metadata={"cost_usd": usage.cost_usd, "input_tokens": usage.input_tokens,
+                            "output_tokens": usage.output_tokens, "latency_ms": latency.model_dump(),
+                            "scope": scope, "truncated": finish_reason in ("max_tokens", "length")})
         return {"citations": [sources[n - 1] for n in valid], "invalid_citations": invalid,
-                "idk": is_idk(answer, len(valid)) or not sources, "usage": usage, "latency": latency,
+                "idk": idk, "usage": usage, "latency": latency,
                 "truncated": finish_reason in ("max_tokens", "length")}
 
     # Nothing indexed matched: don't spend tokens, just say so.
@@ -326,13 +355,22 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
         return AskResponse(answer=IDK_ANSWER, sources=[], provider=llm.name, model=model, retrieval=retrieval_info,
                            **finish(IDK_ANSWER, Usage(), model, time.perf_counter()))
 
+    start_answer()
     if not req.stream:
-        resp = await llm.chat(chat_req)
+        try:
+            resp = await llm.chat(chat_req)
+        except ProviderError as e:
+            failed(e)
+            raise
         return AskResponse(answer=resp.content, sources=sources, provider=llm.name, model=resp.model,
                            retrieval=retrieval_info,
                            **finish(resp.content, resp.usage, resp.model, time.perf_counter(), resp.finish_reason))
 
-    first, gen = await start_stream(llm.stream(chat_req))
+    try:
+        first, gen = await start_stream(llm.stream(chat_req))
+    except ProviderError as e:
+        failed(e)
+        raise
 
     async def events() -> AsyncIterator[str]:
         parts: list[str] = []
@@ -351,6 +389,7 @@ async def ask(req: AskRequest, request: Request, s: Settings = Depends(get_setti
                     break
                 chunk = await anext(gen)
         except ProviderError as e:
+            failed(e)
             yield sse({"type": "error", "error": {"provider": e.provider, "message": e.message}})
             yield "data: [DONE]\n\n"
             return
