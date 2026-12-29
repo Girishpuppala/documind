@@ -5,16 +5,10 @@
 
 Ask questions about a set of documents and get answers with citations, plus an eval report that measures how accurate the answers are.
 
-<a href="https://documind-ui-fp79.onrender.com"><img src="docs/demo/documind-demo.gif" width="100%" alt="Live recording: DocuMind answers a USCIS question with cited sources, opens a citation, then answers questions about a privately uploaded document and declines what it doesn't cover"/></a>
-
-🎬 **[Watch the 80-second walkthrough, with narration](docs/demo/documind-demo.mp4)**: the real app recorded live (UI, hybrid search, citations,
-private upload). The answer text comes from an offline stand-in for Claude used for the recording; the live site uses Claude.
-
-
-
 https://github.com/user-attachments/assets/5d39293f-a9e7-4387-a612-281704fac67a
 
-
+🎬 **80-second walkthrough, with narration** (turn the sound on): the real app recorded live (UI, hybrid search, citations,
+private upload). The answer text comes from an offline stand-in for Claude used for the recording; the live site uses Claude.
 
 - **One API for three model providers:** Claude, OpenAI or Ollama (free, runs on your PC)
 - **Hybrid search:** vector (meaning) search plus BM25-style keyword search in Postgres, merged with Reciprocal Rank Fusion
