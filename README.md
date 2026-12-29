@@ -402,6 +402,16 @@ Everything is set in `.env`; see `.env.example` for the full list. The most impo
 - **Re-ingest is idempotent:** a content hash skips unchanged files, and a changed file replaces its old chunks in one transaction.
 - **The embedding model is recorded in the database,** and the app refuses to start if it changes, because vectors from different models can't be compared.
 
+## What's next
+
+- **Re-measure the Auto route's savings** on a fresh Groq daily quota (free model first, Claude only when the
+  self-check fails).
+- **A second document set** (for example 10-K filings or a framework's docs) with its own eval set, to show the
+  pipeline isn't tuned to the USCIS manual only.
+- **Evals for private uploads:** questions about a visitor's own file, including summaries of whole documents.
+- **An MCP server** so Claude Desktop and other agents can search the manual and get cited passages as a tool.
+- **Grow the eval set** with the kinds of questions it still gets wrong, each checked against the page that answers it.
+
 ## Deploy (Render + Neon)
 
 The live version runs two free Render web services (API and UI) and a free Neon Postgres database. Ollama can't run there, so it uses **Claude for answers** and **OpenAI for embeddings**. `render.yaml` holds all the settings.
